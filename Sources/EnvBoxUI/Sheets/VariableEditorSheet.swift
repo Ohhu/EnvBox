@@ -204,7 +204,7 @@ struct VariableEditorSheet: View {
             )
             LabeledSwitch(
                 title: "敏感值",
-                subtitle: "默认以圆点遮盖",
+                subtitle: "不写入系统环境",
                 tint: EnvBoxTheme.amber,
                 isOn: Binding(
                     get: { isSecret },

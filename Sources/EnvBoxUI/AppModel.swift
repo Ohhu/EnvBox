@@ -209,6 +209,7 @@ final class AppModel {
         shellStatus = await shellTask
 
         if isVaultUnlocked {
+            await retireLegacyFiles()
             refreshActiveFingerprintCache()
             let installed = shellStatus?.isInstalled ?? false
             if payload.settings.shellIntegrationEnabled != installed {
@@ -216,15 +217,21 @@ final class AppModel {
             }
             if payload.activeProfile != nil && payload.settings.autoRestoreActiveProfile {
                 await restoreActiveProfile()
+            } else if !payload.retiredAppliedKeys.isEmpty {
+                _ = await saveNow(force: true)
             }
         }
 
         if isVaultUnlocked {
             syncLoginItem()
-            syncMCPPolicy()
         }
         await refreshSystemEnvironment()
         isBootstrapping = false
+    }
+
+    private func retireLegacyFiles() async {
+        do { try await shellIntegration.retireLegacyFiles(hasActiveProfile: payload.activeProfile != nil) }
+        catch { showAlert(title: "无法清理旧版文件", message: error.localizedDescription) }
     }
 
     func retryVaultUnlock() async {
@@ -232,12 +239,14 @@ final class AppModel {
             payload = try await store.load()
             isVaultUnlocked = true
             vaultError = nil
+            await retireLegacyFiles()
             saveState = .saved(payload.updatedAt)
             refreshActiveFingerprintCache()
             if let id = selection.profileID, payload.profile(id: id) == nil {
                 selection = .system
             }
             shellStatus = await shellIntegration.status()
+            if !payload.retiredAppliedKeys.isEmpty { _ = await saveNow(force: true) }
             await refreshSystemEnvironment()
             showToast("配置库已解锁", style: .success)
         } catch {
@@ -819,6 +828,7 @@ final class AppModel {
         isTogglingShellIntegration = true
         do {
             if enabled {
+                try await shellIntegration.removeActivationScript()
                 try await shellIntegration.install()
                 var warning: String?
                 if let profile = activeProfile {
@@ -869,48 +879,8 @@ final class AppModel {
         payload.settings.shellIntegrationEnabled && (shellStatus?.isInstalled ?? false)
     }
 
-    // MARK: - MCP
-
-    var mcpEnabled: Bool { payload.settings.mcpEnabled }
-    var mcpAllowReveal: Bool { payload.settings.mcpAllowReveal }
-    var mcpHelperPath: String { MCPHelper.executablePath() }
-
-    func setMCPEnabled(_ enabled: Bool) {
-        guard requireVaultUnlocked() else { return }
-        payload.settings.mcpEnabled = enabled
-        syncMCPPolicy()
-        payload.touch()
-        scheduleSave()
-        showToast(enabled ? "MCP 已启用" : "MCP 已关闭", style: enabled ? .success : .info)
-    }
-
-    func setMCPAllowReveal(_ allowed: Bool) {
-        guard requireVaultUnlocked() else { return }
-        payload.settings.mcpAllowReveal = allowed
-        syncMCPPolicy()
-        payload.touch()
-        scheduleSave()
-        showToast(allowed ? "env_reveal 已启用" : "env_reveal 已关闭", style: allowed ? .warning : .info)
-    }
-
-    func mcpSnippet(for client: MCPClient) -> String {
-        client.snippet(helperPath: mcpHelperPath)
-    }
-
-    func copyMCPSnippet(for client: MCPClient) {
-        ClipboardService.shared.copy(mcpSnippet(for: client), clearAfter: nil)
-        showToast("已复制配置", style: .success)
-    }
-
-    func copyMCPPrompt(for client: MCPClient) {
-        ClipboardService.shared.copy(client.prompt(helperPath: mcpHelperPath), clearAfter: nil)
-        showToast("已复制提示词", style: .success)
-    }
-
-    private func syncMCPPolicy() {
-        let policy = MCPPolicy(enabled: payload.settings.mcpEnabled, allowReveal: payload.settings.mcpAllowReveal)
-        try? policy.write()
-    }
+    var cliPath: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/envbox").path }
+    var skillPath: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/skills/envbox/SKILL.md").path }
 
     // MARK: - Login item
 
@@ -1176,6 +1146,17 @@ final class AppModel {
             let snapshot = payload
             do {
                 try await store.save(snapshot)
+                // Save classification first. If revocation fails, the vault still knows which keys to retry.
+                let retired = Set(snapshot.retiredAppliedKeys)
+                if !retired.isEmpty && payload == snapshot {
+                    try await activationService.deactivate(keys: Array(retired))
+                    if payload.activeProfileID == snapshot.activeProfileID {
+                        payload.appliedKeys.removeAll { retired.contains($0) }
+                        payload.appliedFingerprint = nil
+                        payload.touch()
+                    }
+                    shellStatus = await shellIntegration.status()
+                }
                 saveState = .saved(Date())
                 if payload == snapshot {
                     hasUnsavedChanges = false

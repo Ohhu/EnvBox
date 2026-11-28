@@ -111,7 +111,7 @@ Inno 与 PowerShell 读 `HKCU\Environment\Path` 时会自动展开 `REG_EXPAND_S
 
 从源码目录运行（`go run`、直接跑 `dist\*.exe`）视为开发态：自更新被禁用（界面按钮置灰、自动检查跳过、CLI 直接拒绝），避免把开发机覆盖成发布版。
 
-不做便携版：MCP 客户端与开机启动都引用固定绝对路径，便携目录一旦移动就断；而不写安装信息又无法在卸载时清干净 Run 键与 PATH 片段。
+不做便携版：命令行调用方与开机启动都引用固定绝对路径，便携目录一旦移动就断；而不写安装信息又无法在卸载时清干净 Run 键与 PATH 片段。
 
 ### 升级与卸载
 
@@ -167,7 +167,7 @@ Inno 与 PowerShell 读 `HKCU\Environment\Path` 时会自动展开 `REG_EXPAND_S
 | 现象 | 原因 | 对策 |
 | --- | --- | --- |
 | 产物里 CLI 消失 | NTFS 大小写不敏感 | CLI 在 `bin\` 子目录 |
-| CLI 无输出 / MCP 死掉 | 给 CLI 加了 `-H windowsgui` | 只有 GUI 加 |
+| CLI 无输出 | 给 CLI 加了 `-H windowsgui` | 只有 GUI 加 |
 | 高 DPI 发虚 | 缺 PerMonitorV2 清单 | `build/windows/app.manifest` + syso |
 | `generate syso` 报版本不可读 | 资源版本不是四段 | `VERSION.BUILD_NUMBER` |
 | `generate syso` 报 `invalid character` | PowerShell 5.1 写了 BOM | 用无 BOM 编码器写 JSON |

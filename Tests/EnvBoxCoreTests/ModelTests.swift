@@ -16,6 +16,18 @@ struct ModelTests {
         #expect(profile.fingerprint() != original)
     }
 
+    @Test func upgradingOrReclassifyingRetiresOnlyOwnedKeys() {
+        var profile = sampleProfile()
+        var payload = VaultPayload(profiles: [profile], activeProfileID: profile.id,
+                                   appliedKeys: ["API_BASE_URL", "API_TOKEN"])
+        #expect(payload.retiredAppliedKeys == ["API_TOKEN"])
+        let before = profile.fingerprint()
+        profile.variables[0].isSecret = true
+        #expect(profile.fingerprint() != before)
+        payload.profiles = [profile]
+        #expect(payload.retiredAppliedKeys == ["API_BASE_URL", "API_TOKEN"])
+    }
+
     @Test func pendingState() {
         var profile = sampleProfile()
         var payload = VaultPayload(profiles: [profile])

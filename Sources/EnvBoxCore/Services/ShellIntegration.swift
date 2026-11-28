@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum ShellIntegrationMarkers {
@@ -138,11 +139,11 @@ public actor ShellIntegrationService {
             "# This file contains plaintext values because a shell must read them."
         ]
 
-        let currentKeys = Set(normalized.enabledVariables.map { $0.trimmedKey })
+        let currentKeys = Set(normalized.publicVariables.map { $0.trimmedKey })
         for key in Set(staleKeys).subtracting(currentKeys).sorted() {
             lines.append("unset \(key)")
         }
-        for variable in normalized.enabledVariables.sorted(by: { $0.trimmedKey < $1.trimmedKey }) {
+        for variable in normalized.publicVariables.sorted(by: { $0.trimmedKey < $1.trimmedKey }) {
             lines.append(try ShellEscaping.exportLine(variable))
         }
         let content = lines.joined(separator: "\n") + "\n"
@@ -160,12 +161,16 @@ public actor ShellIntegrationService {
         return activationURL
     }
 
+    public func retireLegacyFiles(hasActiveProfile: Bool) throws {
+        let policy = activationDirectoryURL.appendingPathComponent("mcp.json")
+        if unlink(policy.path) == -1, errno != ENOENT { throw EnvBoxError.io("无法撤销旧 MCP 策略") }
+        if !hasActiveProfile { try removeActivationScript() }
+    }
+
     public func removeActivationScript() throws {
-        guard fileManager.fileExists(atPath: activationURL.path) else { return }
-        do {
-            try fileManager.removeItem(at: activationURL)
-        } catch {
-            throw EnvBoxError.io(error.localizedDescription)
+        // Only unlink this managed file (or symlink); never recursively delete a directory at this path.
+        if unlink(activationURL.path) == -1, errno != ENOENT {
+            throw EnvBoxError.io("无法移除旧的 Shell 激活文件")
         }
     }
 

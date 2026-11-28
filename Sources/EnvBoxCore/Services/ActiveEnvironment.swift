@@ -1,324 +1,119 @@
 import CryptoKit
 import Foundation
 
-/// One variable exported by the active activation script. Values never leave this type unless asked for
-/// explicitly via `value(forKey:)`.
-public struct ActiveEnvironmentEntry: Sendable, Equatable {
-    public let name: String
-    public let length: Int
-    public let fingerprint: String
+/// An invocation reads one vault snapshot; the shell activation file is never an input.
+public struct ActiveEnvironment {
+    private let payload: VaultPayload
+    private let profile: EnvProfile
 
-    public init(name: String, length: Int, fingerprint: String) {
-        self.name = name
-        self.length = length
-        self.fingerprint = fingerprint
-    }
-}
-
-/// A read-only view of `~/.envbox/active.zsh`, the single source of truth for "what is applied right now".
-public struct ActiveEnvironmentSnapshot: Sendable, Equatable {
-    public let url: URL
-    public let isAvailable: Bool
-    public let generation: String?
-    public let appliedAt: String?
-    public let entries: [ActiveEnvironmentEntry]
-    public let removedKeys: [String]
-    public let profileName: String?
-
-    public init(
-        url: URL,
-        isAvailable: Bool,
-        generation: String?,
-        appliedAt: String?,
-        entries: [ActiveEnvironmentEntry],
-        removedKeys: [String],
-        profileName: String?
-    ) {
-        self.url = url
-        self.isAvailable = isAvailable
-        self.generation = generation
-        self.appliedAt = appliedAt
-        self.entries = entries
-        self.removedKeys = removedKeys
-        self.profileName = profileName
-    }
-
-    public static func unavailable(url: URL) -> ActiveEnvironmentSnapshot {
-        ActiveEnvironmentSnapshot(
-            url: url,
-            isAvailable: false,
-            generation: nil,
-            appliedAt: nil,
-            entries: [],
-            removedKeys: [],
-            profileName: nil
-        )
-    }
-
-    public func entry(named name: String) -> ActiveEnvironmentEntry? {
-        entries.first { $0.name == name }
-    }
-
-    public var names: [String] { entries.map(\.name) }
-}
-
-public struct ActiveEnvironmentExecResult: Sendable {
-    public let generation: String?
-    public let exitCode: Int32
-    public let signal: Int32?
-    public let stdout: Data
-    public let stderr: Data
-    public let timedOut: Bool
-    public let outputTruncated: Bool
-}
-
-/// Reads, describes and executes against the active environment.
-///
-/// Nothing here pushes state into other processes: every call re-reads the activation file, which is why a
-/// value applied a second ago is visible to this call while an already running process keeps its snapshot.
-public struct ActiveEnvironmentStore: Sendable {
-    public static let maxFileBytes = 8 * 1024 * 1024
-    public static let maxOutputBytes = 256 * 1024
-    public static let maximumTimeout: TimeInterval = 600
-
-    public let url: URL
-    private let fileManager: FileManager
-
-    public init(url: URL = ActiveEnvironmentStore.defaultURL, fileManager: FileManager = .default) {
-        self.url = url
-        self.fileManager = fileManager
-    }
-
-    public static var defaultURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".envbox", isDirectory: true)
-            .appendingPathComponent("active.zsh", isDirectory: false)
-    }
-
-    public func snapshot() -> ActiveEnvironmentSnapshot {
-        guard fileManager.fileExists(atPath: url.path) else {
-            return .unavailable(url: url)
+    public init(payload: VaultPayload) throws {
+        guard let active = payload.activeProfile else {
+            throw EnvBoxError.activeEnvironmentUnavailable("请先在 EnvBox 中激活配置")
         }
-        let data: Data
-        do {
-            data = try SafeFileReader.readData(at: url, maxBytes: Self.maxFileBytes)
-        } catch {
-            return .unavailable(url: url)
+        self.payload = payload
+        self.profile = active
+    }
+
+    public func describe(keys: [String]) -> [String: Any] {
+        let selected = Set(keys)
+        let entries = profile.enabledVariables.sorted { $0.trimmedKey < $1.trimmedKey }
+            .filter { selected.isEmpty || selected.contains($0.trimmedKey) }
+        let names = Set(entries.map(\.trimmedKey))
+        let vars: [[String: Any]] = entries.map { entry in
+            var row: [String: Any] = ["name": entry.trimmedKey, "isSecret": entry.isSecret]
+            if !entry.isSecret {
+                row["length"] = entry.value.utf8.count
+                let digest = SHA256.hash(data: Data(entry.value.utf8))
+                row["fingerprint"] = "sha256:" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            }
+            return row
         }
-        let parsed = Self.parse(String(decoding: data, as: UTF8.self))
-        return ActiveEnvironmentSnapshot(
-            url: url,
-            isAvailable: true,
-            generation: parsed.generation ?? parsed.appliedAt,
-            appliedAt: parsed.appliedAt,
-            entries: parsed.values
-                .sorted { $0.key < $1.key }
-                .map { key, value in
-                    ActiveEnvironmentEntry(
-                        name: key,
-                        length: value.count,
-                        fingerprint: Self.fingerprint(for: value)
-                    )
-                },
-            removedKeys: parsed.removed.sorted(),
-            profileName: parsed.profileName
-        )
+        return ["available": true, "profile": profile.name, "generation": String(profile.fingerprint().prefix(12)),
+                "vars": vars, "count": vars.count, "missing": keys.filter { !names.contains($0) }]
     }
 
-    public func value(forKey key: String) -> String? {
-        guard fileManager.fileExists(atPath: url.path) else { return nil }
-        guard let data = try? SafeFileReader.readData(at: url, maxBytes: Self.maxFileBytes) else { return nil }
-        let parsed = Self.parse(String(decoding: data, as: UTF8.self))
-        return parsed.values.first { $0.key == key }?.value
-    }
-
-    /// Runs `command` inside a fresh non-interactive zsh that first sources the activation file.
-    /// The values are expanded inside that child process, so they never travel back through the caller.
-    public func execute(
-        command: String,
-        requiredKeys: [String] = [],
-        timeout: TimeInterval = 60,
-        loginShell: Bool = false,
-        environment: [String: String]? = nil
-    ) async throws -> ActiveEnvironmentExecResult {
-        try await run(
-            script: command,
-            arguments: [],
-            requiredKeys: requiredKeys,
-            timeout: timeout,
-            loginShell: loginShell,
-            environment: environment
-        )
-    }
-
-    /// Runs `arguments` as a program with the activation file already sourced. Nothing is re-quoted, so the
-    /// caller keeps full control over argument boundaries.
-    public func execute(
-        arguments: [String],
-        requiredKeys: [String] = [],
-        timeout: TimeInterval = 60,
-        loginShell: Bool = false,
-        environment: [String: String]? = nil
-    ) async throws -> ActiveEnvironmentExecResult {
-        guard !arguments.isEmpty else {
-            throw EnvBoxError.processFailed("缺少要执行的命令")
-        }
-        return try await run(
-            script: nil,
-            arguments: arguments,
-            requiredKeys: requiredKeys,
-            timeout: timeout,
-            loginShell: loginShell,
-            environment: environment
-        )
-    }
-
-    private func run(
-        script: String?,
-        arguments: [String],
-        requiredKeys: [String],
-        timeout: TimeInterval,
-        loginShell: Bool,
-        environment: [String: String]?
-    ) async throws -> ActiveEnvironmentExecResult {
-        let current = snapshot()
-        guard current.isAvailable else {
-            throw EnvBoxError.activeEnvironmentUnavailable("激活文件不存在，请先在 EnvBox 中应用配置并启用 Shell 集成")
-        }
-        if !requiredKeys.isEmpty {
-            let present = Set(current.names)
-            let missing = requiredKeys.filter { !present.contains($0) }
-            if !missing.isEmpty {
-                throw EnvBoxError.activeEnvironmentUnavailable("当前配置不包含变量 \(missing.joined(separator: "、"))")
+    func childEnvironment(inheriting base: [String: String]) -> [String: String] {
+        // Older terminals can still contain secrets from a different profile or a previous apply.
+        var env = base
+        for key in payload.appliedKeys { env.removeValue(forKey: key) }
+        for stored in payload.profiles {
+            for variable in stored.variables where variable.isSecret || stored.id == profile.id {
+                env.removeValue(forKey: variable.trimmedKey)
             }
         }
+        for variable in profile.publicVariables { env[variable.trimmedKey] = variable.value }
+        return env
+    }
 
-        let path = ShellEscaping.singleQuoted(url.path)
-        var body = "if [ ! -r \(path) ]; then\n"
-        body += "  print -u2 'EnvBox: 激活文件不可读'\n"
-        body += "  exit 90\n"
-        body += "fi\n"
-        body += "source \(path) || exit 91\n"
-        if let generation = current.generation {
-            body += "export ENVBOX_GENERATION=\(ShellEscaping.singleQuoted(generation))\n"
+    public func execute(_ request: ExecRequest, inheriting base: [String: String] = ProcessInfo.processInfo.environment,
+                        stdout: FileHandle = .standardOutput, stderr: FileHandle = .standardError) async throws -> GroupProcessResult {
+        let entries = profile.enabledVariables
+        for key in request.requiredKeys where !entries.contains(where: { $0.trimmedKey == key }) {
+            throw EnvBoxError.activeEnvironmentUnavailable("配置中没有已启用的 \(key)")
         }
-        if let script {
-            body += script
-            if !script.hasSuffix("\n") { body += "\n" }
+        var input: Data?
+        if let key = request.secretKey {
+            guard let item = entries.first(where: { $0.trimmedKey == key && $0.isSecret }) else {
+                throw EnvBoxError.activeEnvironmentUnavailable("配置中没有已启用的敏感项 \(key)")
+            }
+            input = Data(item.value.utf8) // An empty value still replaces stdin with an empty pipe.
+        }
+        let env = childEnvironment(inheriting: base)
+        let program = request.arguments[0]
+        let executable: URL
+        if program.contains("/") {
+            executable = URL(fileURLWithPath: program)
         } else {
-            body += "exec \"$@\"\n"
-        }
-
-        var childEnvironment = environment ?? ProcessInfo.processInfo.environment
-        if (childEnvironment["PATH"] ?? "").isEmpty {
-            childEnvironment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
-        }
-        childEnvironment["TERM"] = childEnvironment["TERM"] ?? "dumb"
-        childEnvironment["PAGER"] = "cat"
-        childEnvironment["GIT_PAGER"] = "cat"
-        childEnvironment["ENVBOX_ACTIVE_FILE"] = url.path
-
-        let shellArguments = (loginShell ? ["-l"] : ["-f"]) + ["-c", body, "envbox"] + arguments
-        let result = try await GroupProcessRunner.run(
-            executable: URL(fileURLWithPath: "/bin/zsh"),
-            arguments: shellArguments,
-            environment: childEnvironment,
-            timeout: min(max(0.5, timeout), Self.maximumTimeout),
-            maxOutputBytes: Self.maxOutputBytes
-        )
-
-        return ActiveEnvironmentExecResult(
-            generation: current.generation,
-            exitCode: result.exitCode,
-            signal: result.signal,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            timedOut: result.timedOut,
-            outputTruncated: result.outputTruncated
-        )
-    }
-
-    // MARK: - Parsing
-
-    public struct Parsed: Sendable, Equatable {
-        public var generation: String?
-        public var appliedAt: String?
-        public var profileName: String?
-        public var values: [(key: String, value: String)]
-        public var removed: [String]
-
-        public static func == (lhs: Parsed, rhs: Parsed) -> Bool {
-            lhs.generation == rhs.generation
-                && lhs.appliedAt == rhs.appliedAt
-                && lhs.profileName == rhs.profileName
-                && lhs.removed == rhs.removed
-                && lhs.values.map(\.key) == rhs.values.map(\.key)
-                && lhs.values.map(\.value) == rhs.values.map(\.value)
-        }
-    }
-
-    /// Parses the exact line forms EnvBox writes. Unknown lines are ignored so a hand-edited file still works.
-    public static func parse(_ content: String) -> Parsed {
-        var parsed = Parsed(generation: nil, appliedAt: nil, profileName: nil, values: [], removed: [])
-        for rawLine in content.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("#") {
-                if let value = markerValue(line, prefix: "# Generation:") {
-                    parsed.generation = value
-                } else if let value = markerValue(line, prefix: "# Updated:") {
-                    parsed.appliedAt = value
-                } else if let value = markerValue(line, prefix: "# Profile:") {
-                    parsed.profileName = value
-                }
-                continue
+            let paths = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").filter { $0.hasPrefix("/") }
+            guard let url = paths.lazy.map({ URL(fileURLWithPath: String($0)).appendingPathComponent(program) })
+                .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+                throw EnvBoxError.processFailed("找不到指定的可执行程序")
             }
-            if line.hasPrefix("unset ") {
-                let key = String(line.dropFirst("unset ".count))
-                if EnvBoxValidation.isValidKey(key) { parsed.removed.append(key) }
-                continue
-            }
-            guard line.hasPrefix("export ") else { continue }
-            let assignment = String(line.dropFirst("export ".count))
-            guard let separator = assignment.firstIndex(of: "=") else { continue }
-            let key = String(assignment[assignment.startIndex..<separator])
-            let rawValue = String(assignment[assignment.index(after: separator)...])
-            guard EnvBoxValidation.isValidKey(key),
-                  let value = unescapeSingleQuoted(rawValue)
-            else { continue }
-            parsed.values.append((key: key, value: value))
+            executable = url
         }
-        return parsed
+        return try await GroupProcessRunner.run(executable: executable, arguments: Array(request.arguments.dropFirst()),
+                                                environment: env, input: input, timeout: request.timeout, stdout: stdout, stderr: stderr)
     }
+}
 
-    /// Reverses `ShellEscaping.singleQuoted`: `'a'\''b'` becomes `a'b`.
-    public static func unescapeSingleQuoted(_ raw: String) -> String? {
-        guard raw.count >= 2, raw.hasPrefix("'"), raw.hasSuffix("'") else { return nil }
-        let inner = raw.dropFirst().dropLast()
-        var result = ""
-        var index = inner.startIndex
-        while index < inner.endIndex {
-            let character = inner[index]
-            if character == "'" {
-                guard inner[index...].hasPrefix("'\\''") else { return nil }
-                result.append("'")
-                index = inner.index(index, offsetBy: 4)
-                continue
+public struct ExecRequest {
+    public let arguments: [String]
+    public let secretKey: String?
+    let requiredKeys: [String]
+    let timeout: TimeInterval
+
+    public init(_ tokens: [String]) throws {
+        let usage = CLIUsageError("用法：" + CLITopic.exec.usage)
+        var rest = tokens[...]
+        var secret: String?
+        var required: [String] = []
+        var duration: TimeInterval = 60
+        var delimited = false
+        while let flag = rest.first, flag.hasPrefix("-") {
+            rest = rest.dropFirst()
+            if flag == "--" { delimited = true; break }
+            if flag == "--login" || flag == "-l" {
+                throw CLIUsageError("macOS exec 不加载登录 Shell；请使用激活配置中的普通变量")
             }
-            result.append(character)
-            index = inner.index(after: index)
+            guard let value = rest.first else { throw usage }
+            switch flag {
+            case "--secret-stdin":
+                guard secret == nil, EnvBoxValidation.isValidKey(value) else { throw usage }
+                secret = value
+            case "--required-key":
+                guard EnvBoxValidation.isValidKey(value) else { throw usage }
+                required.append(value)
+            case "--timeout":
+                guard let t = TimeInterval(value), t.isFinite, (0.5...600).contains(t) else { throw usage }
+                duration = t
+            default: throw usage // No implicit login shell: startup files can re-export old secrets.
+            }
+            rest = rest.dropFirst()
         }
-        return result
-    }
-
-    private static func markerValue(_ line: String, prefix: String) -> String? {
-        guard line.hasPrefix(prefix) else { return nil }
-        let value = line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
-        return value.isEmpty ? nil : value
-    }
-
-    /// Short, stable digest used to answer "did this value change?" without revealing it.
-    public static func fingerprint(for value: String) -> String {
-        let digest = SHA256.hash(data: Data("EnvBoxFingerprintV1\n\(value)".utf8))
-        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        guard let program = rest.first, !program.isEmpty, secret == nil || delimited else { throw usage }
+        self.arguments = Array(rest)
+        self.secretKey = secret
+        self.requiredKeys = required
+        self.timeout = duration
     }
 }

@@ -77,24 +77,30 @@ func (s *Service) Check(ctx context.Context) (*Available, error) {
 	if s.Client == nil {
 		return nil, errors.New("update: 客户端未初始化")
 	}
-	current := settings.Load()
+	current, err := settings.Read()
+	if err != nil {
+		return nil, err
+	}
 	if current.Update.Check == settings.CheckOff {
 		return nil, settings.ErrDisabled
 	}
 
-	result, err := s.Client.Latest(ctx, current.Update.ETag)
+	// An ETag describes the release response, not the installed version. Reuse it
+	// only when we positively compared that release as up-to-date for this build.
+	etag := ""
+	if current.Update.ETagForVersion == s.Current {
+		etag = current.Update.ETag
+	}
+	result, err := s.Client.Latest(ctx, etag)
 	if err != nil {
 		s.recordCheck("check-failed")
 		return nil, err
 	}
-	if result.ETag != "" && result.ETag != current.Update.ETag {
-		_ = settings.Mutate(func(saved *settings.Settings) error {
-			saved.Update.ETag = result.ETag
-			return nil
-		})
-	}
 	if result.NotModified {
-		s.recordCheck("not-modified")
+		if etag == "" {
+			return nil, errors.New("update: 服务器未返回版本信息，请重试")
+		}
+		s.recordVersionCheck("not-modified", etag)
 		return nil, ErrNoUpdate
 	}
 
@@ -108,7 +114,7 @@ func (s *Service) Check(ctx context.Context) (*Available, error) {
 		return nil, err
 	}
 	if comparison <= 0 {
-		s.recordCheck("up-to-date")
+		s.recordVersionCheck("up-to-date", result.ETag)
 		return nil, ErrNoUpdate
 	}
 	if strings.TrimSpace(current.Update.SkippedVersion) == version {
@@ -135,7 +141,9 @@ func (s *Service) Check(ctx context.Context) (*Available, error) {
 	return available, nil
 }
 
-func (s *Service) recordCheck(outcome string) {
+func (s *Service) recordCheck(outcome string) { s.recordVersionCheck(outcome, "") }
+
+func (s *Service) recordVersionCheck(outcome, etag string) {
 	now := time.Now()
 	if s.CheckClock != nil {
 		now = s.CheckClock()
@@ -144,6 +152,11 @@ func (s *Service) recordCheck(outcome string) {
 	// saved in the settings page.
 	_ = settings.Mutate(func(current *settings.Settings) error {
 		current.Update.MarkChecked(now, outcome)
+		current.Update.ETag = etag
+		current.Update.ETagForVersion = ""
+		if etag != "" {
+			current.Update.ETagForVersion = s.Current
+		}
 		return nil
 	})
 }
@@ -180,11 +193,10 @@ func (s *Service) Download(ctx context.Context, available *Available) (*Pending,
 	if err != nil {
 		return nil, err
 	}
-	stageDir := filepath.Join(dir, available.Version)
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+	installerPath, err := stagedInstaller(available.Version, filepath.Join(dir, available.Version, available.Asset.Name))
+	if err != nil {
 		return nil, err
 	}
-	installerPath := filepath.Join(stageDir, filepath.Base(available.Asset.Name))
 	if err := fsx.WriteFileAtomic(installerPath, data, 0o600); err != nil {
 		return nil, err
 	}
@@ -240,12 +252,17 @@ func (s *Service) Install(pending *Pending) error {
 	if pending == nil || pending.Path == "" {
 		return errors.New("update: 没有待安装的更新包")
 	}
+	path, err := stagedInstaller(pending.To, pending.Path)
+	if err != nil {
+		_ = ClearPending() // the record is ours, a non-staged target is not
+		return err
+	}
 	// Re-hash right before launching: the staged file sits on disk between download
 	// and install, so a swapped file must not reach the installer.
 	// Fail closed and retire the record: a staged file that is gone or unusable
 	// would otherwise keep the UI offering an install that cannot succeed.
 	discard := func(outcome string) {
-		_ = os.Remove(pending.Path)
+		_ = os.Remove(path)
 		_ = ClearPending()
 		if outcome != "" {
 			s.recordCheck(outcome)

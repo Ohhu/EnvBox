@@ -79,7 +79,7 @@ func (a *App) pickImport() (*Payload, error) {
 	if a.dialog == nil {
 		return &Payload{
 			OK:      false,
-			Message: "当前版本无法打开文件选择框；可改用命令行：envbox import <文件> --password <密码>",
+			Message: "当前版本无法打开文件选择框；可改用命令行：envbox import <文件> --password-stdin",
 		}, nil
 	}
 	path, err := a.dialog()
@@ -130,11 +130,7 @@ func (a *App) importArchive(raw string) (*Payload, error) {
 		return &Payload{OK: false, Message: "选择的文件已过期，请重新选择"}, nil
 	}
 
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return a.fail(err)
-	}
-	archive, err := portable.Import(data, request.Passphrase)
+	archive, err := portable.ImportFile(path, request.Passphrase)
 	if err != nil {
 		return a.fail(err)
 	}

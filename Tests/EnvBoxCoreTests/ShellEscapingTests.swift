@@ -21,13 +21,4 @@ struct ShellEscapingTests {
         }
     }
 
-    @Test func launchctlScript() throws {
-        let script = try ProfileActivationService.makeLaunchctlScript(
-            enabled: [EnvVariable(key: "A", value: "1")],
-            staleKeys: ["OLD"]
-        )
-        #expect(script.contains("/bin/launchctl unsetenv OLD"))
-        #expect(script.contains("/bin/launchctl setenv A '1'"))
-        #expect(script.hasPrefix("#!/bin/sh"))
-    }
 }

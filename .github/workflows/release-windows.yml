@@ -201,12 +201,12 @@ jobs:
           ### Windows（x64）
 
           - `EnvBox-__VERSION__-Windows-amd64-Setup.exe`：每用户安装，不需要管理员权限，带开始菜单与卸载器
-          - 命令行与 MCP 服务器随安装包一起装到 `<安装目录>\bin\envbox.exe`
+          - 命令行工具随安装包安装到 `<安装目录>\bin\envbox.exe`
           - 校验值：`SHA256SUMS-windows-amd64.txt`
 
           安装后可在 设置 → 更新 里检查新版本；更新走本仓库的 Releases，可随时关闭。
-          首次运行时如被 SmartScreen 拦截，选择“更多信息 → 仍要运行”。MCP 客户端把命令指向
-          `<安装目录>\bin\envbox.exe mcp`。
+          首次运行时如被 SmartScreen 拦截，选择“更多信息 → 仍要运行”。配套 skill 位于
+          `<安装目录>\skills\envbox`。
           EOF
           sed -i "s/__VERSION__/${VERSION}/g" body.md
             gh release edit "$TAG" --notes-file body.md

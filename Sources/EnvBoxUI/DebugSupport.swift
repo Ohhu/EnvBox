@@ -69,7 +69,7 @@ enum DemoData {
         var payload = VaultPayload(
             profiles: [dev, staging, prod],
             activeProfileID: devID,
-            appliedKeys: dev.enabledVariables.map { $0.key },
+            appliedKeys: dev.publicVariables.map { $0.key },
             appliedFingerprint: dev.fingerprint(),
             settings: AppSettings(
                 autoRestoreActiveProfile: true,

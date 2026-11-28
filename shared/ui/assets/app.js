@@ -23,16 +23,15 @@ const state = {
   filter: "all",
   query: "",
   systemReveal: false,
-  revealedSystem: new Set(),
+  revealedSystem: new Map(),
   sheet: null,
   dialog: null,
   saveState: "saved",
   busy: false,
   revealed: new Set(),
   // Plaintext of secrets the user has asked to see. The host keeps secrets
-  // masked on the wire, so each value is fetched once and kept for the session.
-  plain: {},
-  mcpClient: "generic"
+  // masked on the wire. Keep a value only while its row is revealed.
+  plain: Object.create(null)
 };
 
 const TINT_NAMES = { aurora: "极光", ocean: "海洋", ember: "余烬", orchid: "兰紫", lime: "青柠", slate: "石墨" };
@@ -169,7 +168,7 @@ function saveStateHTML() {
   const title = failed ? "未保存" : "已保存";
   const sub = failed
     ? "上一次改动没有写进配置库"
-    : (applied ? applied + " 个变量已写入本机" : "尚未应用到本机");
+    : (state.data.activeId ? applied + " 个普通变量已写入本机" : "尚未应用到本机");
   return '<span class="save-state' + (failed ? " failed" : "") + '" title="' + esc(sub) + '">'
     + '<span class="ico">' + icon(failed ? "x" : "check", 13) + '</span>'
     + '<span><div>' + esc(title) + '</div><div class="sub">' + esc(sub) + '</div></span></span>';
@@ -349,11 +348,11 @@ function systemRowsHTML() {
   if (!rows.length) return '<div class="empty">没有匹配的变量</div>';
   return rows.map(function (variable) {
     // macOS conceals each sensitive row on its own as well as all at once.
-    const hidden = variable.sensitive && !state.systemReveal && !state.revealedSystem.has(variable.key);
+    const hidden = variable.sensitive && !state.revealedSystem.has(variable.key);
     const key = esc(variable.key);
     return '<div class="srow">'
       + '<div class="vkey"><span class="vlock">' + (variable.sensitive ? icon("lock", 11) : "") + '</span>' + esc(variable.key) + '</div>'
-      + '<div class="vval' + (hidden ? " masked" : "") + '">' + esc(hidden ? "••••••••" : variable.value) + '</div>'
+      + '<div class="vval' + (hidden ? " masked" : "") + '">' + esc(hidden ? "••••••••" : (variable.sensitive ? state.revealedSystem.get(variable.key) : variable.value)) + '</div>'
       + '<div><span class="badge">' + kindLabel(variable.kind) + '</span></div>'
       + '<div><span class="badge' + (variable.applied ? " envbox" : "") + '">' + (variable.applied ? "EnvBox" : "用户") + '</span></div>'
       + '<div class="vacts">'
@@ -372,12 +371,11 @@ function settingsHTML() {
   const settings = data.settings;
   const update = data.update;
   const shell = data.shell;
-  const mcp = data.mcp;
 
   let html = '<div class="crumb">Settings</div>';
   html += '<div class="page-head">'
     + '<span class="page-tile" style="background:linear-gradient(140deg,var(--brand-violet),var(--brand-indigo))">' + icon("gear", 23) + '</span>'
-    + '<div class="head-copy"><h1>设置</h1><div class="page-sub">启动、Shell 集成、MCP 与更新。</div></div>'
+    + '<div class="head-copy"><h1>设置</h1><div class="page-sub">启动、Shell 集成、CLI 与更新。</div></div>'
     + '</div>';
 
   html += '<div class="settings-grid">';
@@ -394,11 +392,9 @@ function settingsHTML() {
       + (shell.installed ? "移除" : "安装") + '</button>')
     + '</div>';
 
-  html += '<div class="panel"><div class="panel-head"><h3>MCP</h3></div>'
-    + settingRow("启用 MCP 服务器", "让 Claude、Cursor 等客户端读取配置库。", switchHTML("mcp-enabled", mcp.enabled))
-    + (mcp.enabled
-      ? mcpWiringHTML() + settingRow("允许读取明文", "关闭时 env_reveal 只返回掩码。", switchHTML("mcp-reveal", mcp.allowReveal))
-      : "")
+  html += '<div class="panel"><div class="panel-head"><h3>CLI 与 Skill</h3></div>'
+    + settingRow("命令行", esc(data.cliPath), '<button class="btn" data-act="copy-cli-path">' + icon("copy", 13) + '复制路径</button>')
+    + settingRow("EnvBox Skill", esc(data.skillPath), '<button class="btn" data-act="copy-skill-path">' + icon("copy", 13) + '复制路径</button>')
     + '</div>';
 
   const meta = [];
@@ -429,33 +425,6 @@ function settingRow(title, description, control) {
     + '<div style="display:flex;align-items:center;gap:8px">' + control + '</div></div>';
 }
 
-// mcpWiringHTML mirrors the macOS settings card: pick a client, see the exact
-// config, copy it, or copy a prompt that makes an agent wire itself up.
-function mcpWiringHTML() {
-  const clients = (state.data && state.data.mcpClients) || [];
-  if (!clients.length) return "";
-  const client = clients.find(function (item) { return item.id === state.mcpClient; }) || clients[0];
-  return '<div class="setting wide"><div>'
-    + '<div class="setting-title">客户端接入</div>'
-    + '<div class="setting-desc">选中客户端后复制配置；提示词交给 agent，让它自己接上。</div>'
-    + '<div class="chips" style="margin-top:10px">'
-    + clients.map(function (item) {
-      return '<button class="chip' + (item.id === client.id ? " active" : "") + '" data-act="mcp-client" data-value="' + esc(item.id) + '">' + esc(item.name) + '</button>';
-    }).join("")
-    + '</div>'
-    + '<pre class="snippet">' + esc(client.snippet) + '</pre>'
-    + '<div class="cmd-row">'
-    + '<button class="btn primary" data-act="mcp-copy-snippet">' + icon("copy", 13) + esc(client.snippetLabel) + '</button>'
-    + '<button class="btn" data-act="mcp-copy-prompt">' + icon("sparkles", 13) + '复制提示词</button>'
-    + '</div>'
-    + '</div></div>';
-}
-
-function currentMCPClient() {
-  const clients = (state.data && state.data.mcpClients) || [];
-  return clients.find(function (item) { return item.id === state.mcpClient; }) || clients[0] || null;
-}
-
 function switchHTML(act, on) {
   return '<button class="switch' + (on ? " on" : "") + '" data-act="' + act + '" role="switch" aria-checked="' + (on ? "true" : "false") + '"></button>';
 }
@@ -476,10 +445,10 @@ function sheetHTML() {
   const draft = sheet.draft;
   return '<div class="sheet-backdrop" data-act="sheet-backdrop"><div class="sheet" data-sheet="1">'
     + '<div class="sheet-head"><h2>' + (sheet.index < 0 ? "添加变量" : "编辑变量") + '</h2>'
-    + '<p>敏感变量的值会加密保存，列表里默认遮盖。</p></div>'
+    + '<p>敏感项保存在加密库，不写入环境变量。</p></div>'
     + '<div class="sheet-body">'
     + fieldHTML("变量名", '<input id="f-key" type="text" value="' + esc(draft.key) + '" placeholder="API_BASE_URL" spellcheck="false" autocomplete="off">')
-    + fieldHTML("值", '<input id="f-value" type="text" value="' + esc(draft.value) + '" placeholder="https://…" spellcheck="false" autocomplete="off">')
+    + fieldHTML("值", '<input id="f-value" type="' + (draft.secret ? "password" : "text") + '" value="' + esc(draft.value) + '" placeholder="https://…" spellcheck="false" autocomplete="off">')
     + fieldHTML("备注", '<input id="f-note" type="text" value="' + esc(draft.note) + '" placeholder="可选" autocomplete="off">')
     + '<label class="checkrow"><input id="f-enabled" type="checkbox" ' + (draft.enabled ? "checked" : "") + '> 启用这个变量</label>'
     + '<label class="checkrow"><input id="f-secret" type="checkbox" ' + (draft.secret ? "checked" : "") + '> 标记为敏感值</label>'
@@ -502,7 +471,7 @@ function profileSheetHTML(sheet) {
   const creating = sheet.mode === "create";
   return '<div class="sheet-backdrop" data-act="sheet-backdrop"><div class="sheet sheet-narrow" data-sheet="1">'
     + '<div class="sheet-head"><h2>' + (creating ? "新建配置" : "编辑配置") + '</h2>'
-    + '<p>' + (creating ? "配置是一组环境变量，应用这个配置时会整组写入。" : "改名或改备注不会动已经写入本机的变量。") + '</p></div>'
+    + '<p>' + (creating ? "应用时只写入已启用的普通变量。" : "改名或改备注不会动已经写入本机的变量。") + '</p></div>'
     + '<div class="sheet-body">'
     + fieldHTML("名称", '<input id="f-name" type="text" maxlength="60" value="' + esc(draft.name) + '" placeholder="例如 本地开发" spellcheck="false" autocomplete="off">')
     + fieldHTML("备注", '<input id="f-note" type="text" maxlength="500" value="' + esc(draft.note) + '" placeholder="可选" autocomplete="off">')
@@ -670,7 +639,7 @@ function refreshList() {
 // Actions that write the vault; everything else is read-only or machine state.
 const PERSIST_ACTIONS = {
   "save-profile": 1, "delete-profile": 1, "duplicate-profile": 1, "save-settings": 1,
-  "set-autostart": 1, "set-mcp": 1, "shell-install": 1, "shell-uninstall": 1,
+  "set-autostart": 1, "shell-install": 1, "shell-uninstall": 1,
   "export": 1, "import": 1
 };
 
@@ -726,7 +695,7 @@ function plainOf(variable) {
 }
 
 // plainValue resolves a secret to its real text. The host answers "reveal" with
-// one value so /api/state can stay masked; the answer is cached for the session.
+// one value so /api/state can stay masked. Copy/edit need no retained plaintext.
 async function plainValue(variable) {
   if (!variable) throw new Error("变量不存在");
   if (!variable.secret) return variable.value;
@@ -734,8 +703,14 @@ async function plainValue(variable) {
   if (cached !== undefined) return cached;
   const result = await bridge.dispatch("reveal", { id: variable.id });
   if (!result || result.ok === false) throw new Error((result && result.message) || "无法读取明文");
-  state.plain[variable.id] = result.value;
-  return result.value;
+  return result.value ?? "";
+}
+
+async function systemValue(key) {
+  if (state.revealedSystem.has(key)) return state.revealedSystem.get(key);
+  const result = await bridge.dispatch("reveal", { systemKey: key });
+  if (!result || !result.ok) throw new Error((result && result.message) || "无法读取系统变量");
+  return result.value ?? "";
 }
 
 // copyValue goes through the host so a secret carries the clipboard formats that
@@ -747,6 +722,7 @@ async function copyValue(text, sensitive, message) {
     toast(message || result.message || "已复制");
     return;
   }
+  if (flags) { toast("无法安全复制敏感值", true); return; }
   try {
     await navigator.clipboard.writeText(text);
     toast(message || (flags ? "已复制，请尽快粘贴" : "已复制"));
@@ -906,12 +882,13 @@ async function persistVariableSheet(sheet) {
     variable.note = note;
     variable.enabled = enabled;
     variable.secret = secret;
+    variable.masked = false;
   }
 
   sheet.draft = { id: sheet.draft.id, key: key, value: value, note: note, enabled: enabled, secret: secret };
   const result = await run("save-profile", { profile: next });
   if (!result || result.ok === false) return;
-  if (secret && sheet.draft.id) state.plain[sheet.draft.id] = value;
+  if (state.revealed.has(sheet.draft.id)) state.plain[sheet.draft.id] = value;
   state.sheet = null;
   render();
 }
@@ -1021,12 +998,13 @@ document.addEventListener("click", async function (event) {
     const id = target.getAttribute("data-vid");
     if (state.revealed.has(id)) {
       state.revealed.delete(id);
+      delete state.plain[id];
       render();
       return;
     }
     const variable = variableById(id);
     try {
-      await plainValue(variable);
+      state.plain[id] = await plainValue(variable);
       state.revealed.add(id);
     } catch (error) {
       toast(error.message, true);
@@ -1044,7 +1022,7 @@ document.addEventListener("click", async function (event) {
       } else if (subject.variable) {
         await copyValue(await plainValue(subject.variable), subject.sensitive);
       } else {
-        await copyValue(subject.value, subject.sensitive);
+        await copyValue(subject.sensitive ? await systemValue(subject.key) : subject.value, subject.sensitive);
       }
     } catch (error) {
       toast(error.message, true);
@@ -1055,7 +1033,10 @@ document.addEventListener("click", async function (event) {
   if (act === "reveal-system") {
     const key = target.getAttribute("data-key") || "";
     if (state.revealedSystem.has(key)) state.revealedSystem.delete(key);
-    else state.revealedSystem.add(key);
+    else {
+      try { state.revealedSystem.set(key, await systemValue(key)); }
+      catch (error) { toast(error.message, true); }
+    }
     render();
     return;
   }
@@ -1163,7 +1144,17 @@ document.addEventListener("click", async function (event) {
   }
 
   if (act === "toggle-system-reveal") {
-    state.systemReveal = !state.systemReveal;
+    if (state.systemReveal) {
+      state.revealedSystem.clear();
+      state.systemReveal = false;
+    } else {
+      try {
+        for (const entry of state.data.system.filter(v => v.sensitive)) {
+          state.revealedSystem.set(entry.key, await systemValue(entry.key));
+        }
+        state.systemReveal = true;
+      } catch (error) { state.revealedSystem.clear(); toast(error.message, true); }
+    }
     render();
     return;
   }
@@ -1173,32 +1164,14 @@ document.addEventListener("click", async function (event) {
     return;
   }
 
-  if (act === "mcp-enabled") {
-    await run("set-mcp", { enabled: !state.data.mcp.enabled, allowReveal: state.data.mcp.allowReveal });
-    return;
-  }
-
-  if (act === "mcp-reveal") {
-    await run("set-mcp", { enabled: state.data.mcp.enabled, allowReveal: !state.data.mcp.allowReveal });
-    return;
-  }
-
   if (act === "shell-install") { await run("shell-install"); return; }
   if (act === "shell-uninstall") { await run("shell-uninstall"); return; }
   if (act === "update-check") { await run("update-check"); return; }
   if (act === "update-download") { await run("update-download"); return; }
   if (act === "update-install") { await run("update-install"); return; }
 
-  if (act === "mcp-client") {
-    state.mcpClient = target.getAttribute("data-value") || "generic";
-    render();
-    return;
-  }
-
-  if (act === "mcp-copy-snippet" || act === "mcp-copy-prompt") {
-    const client = currentMCPClient();
-    if (!client) return;
-    await copyValue(act === "mcp-copy-prompt" ? client.prompt : client.snippet, false);
+  if (act === "copy-cli-path" || act === "copy-skill-path") {
+    await copyValue(act === "copy-cli-path" ? state.data.cliPath : state.data.skillPath, false);
     return;
   }
 
@@ -1229,6 +1202,10 @@ document.addEventListener("input", function (event) {
 
 document.addEventListener("change", function (event) {
   const select = event.target;
+  if (select && select.id === "f-secret") {
+    document.getElementById("f-value").type = select.checked ? "password" : "text";
+    return;
+  }
   if (!select || select.getAttribute("data-role") !== "check") return;
   run("save-settings", { check: select.value });
 });
@@ -1282,6 +1259,7 @@ async function start() {
     document.body.dataset.host = hostKind;
     const data = await bridge.state();
     state.data = data;
+    if (data.warning) toast(data.warning, true);
     const requested = params.get("view");
     if (requested === "system" || requested === "settings" || requested === "profiles") state.view = requested;
     const active = data.profiles.find(function (p) { return p.active; });

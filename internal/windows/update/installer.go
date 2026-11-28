@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/Ohhu/EnvBox/internal/windows/fsx"
 	"github.com/Ohhu/EnvBox/internal/windows/winsys"
@@ -94,22 +95,53 @@ func ClearPending() error {
 	return nil
 }
 
-// PruneStaged removes the staged installer tree that the given file lives in,
-// so consecutive updates do not accumulate installers.
-func PruneStaged(stagedPath string) error {
-	if stagedPath == "" {
-		return nil
+// stagedInstaller accepts only the single canonical artifact name emitted by Download.
+// Reject redirected stage directories as well as a redirected file before any cleanup.
+func stagedInstaller(version, path string) (string, error) {
+	invalid := errors.New("update: 安装包不在指定的更新目录，请重新下载")
+	if !strictVersion.MatchString(version) || strings.HasPrefix(version, "v") {
+		return "", invalid
 	}
 	root, err := UpdatesDir()
 	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(root, version)
+	expected := filepath.Join(dir, InstallerName(version))
+	if !filepath.IsAbs(path) || !strings.EqualFold(path, expected) {
+		return "", invalid
+	}
+	for _, entry := range []string{root, dir, expected} {
+		info, err := os.Lstat(entry)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		meta := info.Sys().(*syscall.Win32FileAttributeData)
+		if meta.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (entry == expected && !info.Mode().IsRegular()) || (entry != expected && !info.IsDir()) {
+			return "", invalid
+		}
+	}
+	return expected, nil
+}
+
+// Only retire the installer we staged, never other files in its directory.
+func PruneStaged(path string) error {
+	version := filepath.Base(filepath.Dir(path))
+	file, err := stagedInstaller(version, path)
+	if err != nil {
+		return nil
+	} // legacy or unrelated paths are not ours to delete
+	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	dir := filepath.Dir(stagedPath)
-	rel, err := filepath.Rel(root, dir)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	err = os.Remove(filepath.Dir(file))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ERROR_DIR_NOT_EMPTY) {
 		return nil
 	}
-	return os.RemoveAll(dir)
+	return err
 }
 
 // describeFileError classifies a file error instead of echoing the OS text.

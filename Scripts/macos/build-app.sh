@@ -72,6 +72,8 @@ cp Resources/Info.plist "$APP_PATH/Contents/Info.plist"
 # 共享界面：与 Windows 版是同一批文件，WebUIRoot 从 Contents/Resources/web 读取。
 rm -rf "$APP_PATH/Contents/Resources/web"
 cp -R shared/ui/assets "$APP_PATH/Contents/Resources/web"
+mkdir -p "$APP_PATH/Contents/Resources/skills/envbox"
+cp skills/envbox/SKILL.md "$APP_PATH/Contents/Resources/skills/envbox/"
 chmod 644 "$APP_PATH/Contents/Info.plist" "$APP_PATH/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP_PATH/Contents/PkgInfo"
 

@@ -93,6 +93,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#DistDir}\EnvBox.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; CLI 放在 bin\ 子目录：NTFS 大小写不敏感，{app}\EnvBox.exe 与 {app}\envbox.exe 会互相覆盖
 Source: "{#DistDir}\bin\envbox.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "{#DistDir}\skills\envbox\SKILL.md"; DestDir: "{app}\skills\envbox"; Flags: ignoreversion
 Source: "{#DistDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#DistDir}\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
@@ -114,8 +115,8 @@ Filename: "{app}\bin\envbox.exe"; Parameters: "uninstall-cleanup"; Flags: runhid
 [CustomMessages]
 en.EnvBoxStillRunning=The installer needs to replace EnvBox's files, but EnvBox is still running.%n%nClose EnvBox from its notification-area icon, then choose Retry.
 zh.EnvBoxStillRunning=安装程序需要覆盖 EnvBox 的程序文件，但 EnvBox 仍在运行。%n%n请从通知区域图标退出 EnvBox，然后选择“重试”。
-en.EnvBoxHelperLocked=Setup could not replace %1 because it is still running.%n%nAn editor or agent is using EnvBox's MCP server (envbox.exe). Quit that program - or end envbox.exe in Task Manager - then choose Retry.
-zh.EnvBoxHelperLocked=安装程序无法替换 %1：它仍在运行。%n%n有编辑器或 Agent 正在使用 EnvBox 的 MCP 服务（envbox.exe）。请退出该程序，或在任务管理器里结束 envbox.exe，然后选择“重试”。
+en.EnvBoxHelperLocked=Setup could not replace %1 because it is still running.%n%nThe EnvBox CLI (envbox.exe) is in use. Close the calling program - or end envbox.exe in Task Manager - then choose Retry.
+zh.EnvBoxHelperLocked=安装程序无法替换 %1：它仍在运行。%n%nEnvBox 命令行工具（envbox.exe）正在使用中。请退出该程序，或在任务管理器里结束 envbox.exe，然后选择“重试”。
 
 [Code]
 { EnvBox lives in the notification area, so it keeps running after the window is

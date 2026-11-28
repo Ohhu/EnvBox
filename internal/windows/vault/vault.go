@@ -8,6 +8,7 @@
 package vault
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -162,8 +163,9 @@ func (p *MemoryProvider) LoadOrCreate() (*Key, error) {
 
 // Store is the vault file plus its key provider.
 type Store struct {
-	Path     string
-	Provider KeyProvider
+	Path        string
+	Provider    KeyProvider
+	writeLocked bool
 }
 
 // DefaultVaultPath returns <config dir>\vault.envbox, i.e.
@@ -200,15 +202,12 @@ func NewStore() (*Store, error) {
 
 // Load reads and decrypts the vault. A missing file yields an empty payload.
 func (s *Store) Load() (*model.VaultPayload, error) {
-	raw, err := os.ReadFile(s.Path)
+	raw, err := fsx.ReadFileLimited(s.Path, model.MaxVaultFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return model.EmptyVaultPayload(model.Now()), nil
 		}
 		return nil, err
-	}
-	if len(raw) > model.MaxVaultFileBytes {
-		return nil, errors.New("vault: 配置库文件超过大小上限")
 	}
 
 	var envelope model.VaultEnvelope
@@ -246,11 +245,27 @@ func (s *Store) Load() (*model.VaultPayload, error) {
 	if err := model.ValidatePayload(&payload); err != nil {
 		return nil, err
 	}
+	payload.DiskRevision = sha256.Sum256(raw)
 	return &payload, nil
 }
 
 // Save encrypts and atomically writes the vault.
 func (s *Store) Save(payload *model.VaultPayload) error {
+	if !s.writeLocked {
+		return s.WithWriteLock(func(locked *Store) error { return locked.Save(payload) })
+	}
+	// A writer that loaded before another process committed must retry from a fresh snapshot.
+	var revision [sha256.Size]byte
+	raw, err := fsx.ReadFileLimited(s.Path, model.MaxVaultFileBytes)
+	if err == nil {
+		revision = sha256.Sum256(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if revision != payload.DiskRevision {
+		return ErrConflict
+	}
+
 	if err := model.ValidatePayload(payload); err != nil {
 		return err
 	}
@@ -289,5 +304,9 @@ func (s *Store) Save(payload *model.VaultPayload) error {
 	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
 		return err
 	}
-	return fsx.WriteFileAtomic(s.Path, encoded, 0o600)
+	if err := fsx.WriteFileAtomic(s.Path, encoded, 0o600); err != nil {
+		return err
+	}
+	payload.DiskRevision = sha256.Sum256(encoded)
+	return nil
 }

@@ -233,7 +233,7 @@ struct ProfileDetailView: View {
             InfoBanner(
                 icon: "arrow.clockwise",
                 title: "已打开的终端仍在使用旧值",
-                message: "重新打开终端后生效。agent 通过 MCP 读取。",
+                message: "普通变量在新终端生效。敏感项仅供 CLI 按名取用。",
                 tint: EnvBoxTheme.aqua,
                 actionTitle: "知道了",
                 action: { model.acknowledgeRestartHint() }

@@ -68,6 +68,17 @@ func (p EnvProfile) EnabledVariables() []EnvVariable {
 	return out
 }
 
+// PublicVariables returns the only entries safe to export to an environment or shell snapshot.
+func (p EnvProfile) PublicVariables() []EnvVariable {
+	out := make([]EnvVariable, 0, len(p.Variables))
+	for _, v := range p.Variables {
+		if v.IsEnabled && !v.IsSecret {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // SecretCount counts variables flagged as sensitive.
 func (p EnvProfile) SecretCount() int {
 	n := 0
@@ -101,11 +112,11 @@ func (p EnvProfile) Normalized() EnvProfile {
 	return out
 }
 
-// Fingerprint is a stable, non-reversible digest of the enabled environment.
+// Fingerprint is a stable digest of the published (non-secret) environment.
 // It must stay byte-identical to the macOS implementation so that both
 // platforms agree on whether the applied environment is up to date.
 func (p EnvProfile) Fingerprint() string {
-	enabled := p.EnabledVariables()
+	enabled := p.PublicVariables()
 	sort.Slice(enabled, func(i, j int) bool {
 		return enabled[i].TrimmedKey() < enabled[j].TrimmedKey()
 	})
@@ -130,8 +141,6 @@ type AppSettings struct {
 	AutoClearSensitiveClipboard  bool `json:"autoClearSensitiveClipboard"`
 	HasCompletedFirstApply       bool `json:"hasCompletedFirstApply"`
 	ShellIntegrationEnabled      bool `json:"shellIntegrationEnabled"`
-	MCPEnabled                   bool `json:"mcpEnabled"`
-	MCPAllowReveal               bool `json:"mcpAllowReveal"`
 	LaunchAtLogin                bool `json:"launchAtLogin"`
 	HasAcknowledgedRestartHint   bool `json:"hasAcknowledgedRestartHint"`
 }
@@ -149,6 +158,8 @@ func DefaultAppSettings() AppSettings {
 
 // VaultPayload is the plaintext inside the encrypted local vault.
 type VaultPayload struct {
+	// DiskRevision identifies the ciphertext read by the Windows store; never serialized.
+	DiskRevision       [32]byte     `json:"-"`
 	SchemaVersion      int          `json:"schemaVersion"`
 	Profiles           []EnvProfile `json:"profiles"`
 	ActiveProfileID    *string      `json:"activeProfileID"`

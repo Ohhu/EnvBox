@@ -3,6 +3,7 @@
 package winsys
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -34,9 +35,43 @@ type EnvStore struct {
 // NewUserEnvStore targets HKCU\Environment.
 func NewUserEnvStore() *EnvStore { return &EnvStore{KeyPath: EnvKeyPath} }
 
+// MachinePath reads only the machine component needed to rebuild login PATH.
+func MachinePath() (*EnvEntry, error) {
+	key, err := openKey(syscall.HKEY_LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, KeyQueryValue)
+	if errors.Is(err, ErrorFileNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer key.Close()
+	typ, value, err := key.QueryString("Path")
+	if errors.Is(err, ErrorFileNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if typ != RegSZ && typ != RegExpandSZ {
+		return nil, nil
+	}
+	return &EnvEntry{Name: "PATH", Type: typ, Value: value}, nil
+}
+
 // List returns every value of the key, sorted by name.
 func (s *EnvStore) List() ([]EnvEntry, error) {
-	key, err := OpenUserKey(s.path())
+	return s.list(true)
+}
+
+// ListRaw returns the literal strings: login exec must expand against the clean
+// child environment, never against stale values in the EnvBox process.
+func (s *EnvStore) ListRaw() ([]EnvEntry, error) { return s.list(false) }
+
+func (s *EnvStore) list(expand bool) ([]EnvEntry, error) {
+	key, err := openKey(syscall.HKEY_CURRENT_USER, s.path(), KeyQueryValue)
+	if errors.Is(err, ErrorFileNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +87,7 @@ func (s *EnvStore) List() ([]EnvEntry, error) {
 		switch v.Type {
 		case RegSZ, RegExpandSZ:
 			entry.Value = decodeUTF16(v.Data)
-			if v.Type == RegExpandSZ {
+			if expand && v.Type == RegExpandSZ {
 				entry.Expanded = ExpandEnvironment(entry.Value)
 			} else {
 				entry.Expanded = entry.Value
@@ -72,35 +107,51 @@ func (s *EnvStore) List() ([]EnvEntry, error) {
 
 // Remove deletes the named variables, case-insensitively, and reports which ones existed.
 func (s *EnvStore) Remove(names []string) ([]string, error) {
-	key, err := CreateUserKey(s.path())
+	if len(names) == 0 {
+		return nil, nil
+	}
+	key, err := openKey(syscall.HKEY_CURRENT_USER, s.path(), KeyQueryValue|KeySetValue)
+	if errors.Is(err, ErrorFileNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer key.Close()
 
-	existing, err := s.List()
+	existing, err := s.ListRaw()
 	if err != nil {
 		return nil, err
 	}
+	return removeOwned(key, existing, names, nil)
+}
+
+type registryWriter interface {
+	SetString(name, value string, valueType uint32) error
+	DeleteValue(name string) error
+}
+
+// Only actual AppliedKeys confer ownership. Do not delete unrelated registry
+// entries, even if a profile happens to define a secret with the same name.
+func removeOwned(key registryWriter, existing []EnvEntry, previous []string, keep map[string]bool) ([]string, error) {
 	spelling := make(map[string]string, len(existing))
 	for _, entry := range existing {
-		spelling[strings.ToUpper(entry.Name)] = entry.Name
-	}
-
-	removed := make([]string, 0, len(names))
-	for _, name := range names {
-		upper := strings.ToUpper(strings.TrimSpace(name))
-		if upper == "" {
-			continue
+		if entry.Type == RegSZ || entry.Type == RegExpandSZ {
+			spelling[strings.ToUpper(entry.Name)] = entry.Name
 		}
+	}
+	var removed []string
+	for _, name := range previous {
+		upper := strings.ToUpper(name)
 		actual, ok := spelling[upper]
-		if !ok {
+		if !ok || keep[upper] {
 			continue
 		}
 		if err := key.DeleteValue(actual); err != nil {
-			return removed, err
+			return removed, fmt.Errorf("winsys: 清理残留变量 %s 失败：%w", actual, err)
 		}
 		removed = append(removed, actual)
+		delete(spelling, upper)
 	}
 	sort.Strings(removed)
 	return removed, nil
@@ -126,7 +177,7 @@ type ApplyReport struct {
 	Warnings []string
 }
 
-// Apply writes the profile's enabled variables and removes keys that the
+// Apply writes the profile's enabled public variables and removes keys that the
 // previously applied profile owned but this one no longer defines.
 //
 // Windows semantics handled here:
@@ -134,88 +185,66 @@ type ApplyReport struct {
 //   - an empty string is a defined-but-empty variable, distinct from missing;
 //   - REG_EXPAND_SZ is preserved instead of being frozen into REG_SZ.
 func (s *EnvStore) Apply(profile model.EnvProfile, previouslyApplied []string) (ApplyReport, error) {
-	normalized := profile.Normalized()
-	if err := model.ValidateProfile(normalized); err != nil {
+	if err := model.ValidateProfile(profile); err != nil {
 		return ApplyReport{}, err
 	}
-
-	enabled := normalized.EnabledVariables()
-	sort.Slice(enabled, func(i, j int) bool {
-		return strings.ToUpper(enabled[i].TrimmedKey()) < strings.ToUpper(enabled[j].TrimmedKey())
-	})
-
-	report := ApplyReport{}
-	desired := make(map[string]model.EnvVariable, len(enabled))
-	for _, v := range enabled {
-		key := v.TrimmedKey()
-		upper := strings.ToUpper(key)
-		if other, dup := desired[upper]; dup {
-			return report, fmt.Errorf("winsys: 变量名重复（Windows 不区分大小写）：%s 与 %s", other.TrimmedKey(), key)
-		}
-		desired[upper] = v
+	if len(profile.PublicVariables()) == 0 {
+		removed, err := s.Remove(previouslyApplied)
+		return ApplyReport{Stale: removed}, err
 	}
-
 	key, err := CreateUserKey(s.path())
 	if err != nil {
-		return report, err
+		return ApplyReport{}, err
 	}
 	defer key.Close()
+	existing, err := s.ListRaw()
+	if err != nil {
+		return ApplyReport{}, err
+	}
+	return applyVariables(key, existing, profile, previouslyApplied)
+}
 
-	existing, err := s.List()
+func applyVariables(key registryWriter, existing []EnvEntry, profile model.EnvProfile, previous []string) (ApplyReport, error) {
+	var report ApplyReport
+	public := profile.PublicVariables()
+	sort.Slice(public, func(i, j int) bool {
+		return strings.ToUpper(public[i].TrimmedKey()) < strings.ToUpper(public[j].TrimmedKey())
+	})
+	desired := make(map[string]bool, len(public))
+	for _, v := range public {
+		desired[strings.ToUpper(v.TrimmedKey())] = true
+	}
+	entries := make(map[string]EnvEntry, len(existing))
+	for _, entry := range existing {
+		upper := strings.ToUpper(entry.Name)
+		if desired[upper] && entry.Type != RegSZ && entry.Type != RegExpandSZ {
+			return report, fmt.Errorf("winsys: %s 不是字符串类型，未覆盖", entry.Name)
+		}
+		entries[upper] = entry
+	}
+	var err error
+	report.Stale, err = removeOwned(key, existing, previous, desired)
 	if err != nil {
 		return report, err
 	}
-	spelling := make(map[string]string, len(existing))
-	for _, entry := range existing {
-		spelling[strings.ToUpper(entry.Name)] = entry.Name
-	}
-
-	for upper, variable := range desired {
-		name := spelling[upper]
-		if name == "" {
-			name = variable.TrimmedKey()
-		} else if name != variable.TrimmedKey() {
-			// Windows ignores case, so the existing spelling wins; say so instead of
-			// silently rewriting the name the user typed.
-			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 已按注册表里的拼写 %s 写入", variable.TrimmedKey(), name))
+	for _, v := range public {
+		name := v.TrimmedKey()
+		entry := entries[strings.ToUpper(name)]
+		if entry.Name != "" && entry.Name != name {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 已按注册表里的拼写 %s 写入", name, entry.Name))
+			name = entry.Name
 		}
-		if err := key.SetString(name, variable.Value, valueTypeFor(existing, upper, variable.Value)); err != nil {
+		typ := uint32(RegSZ)
+		if entry.Type == RegExpandSZ && strings.ContainsRune(v.Value, '%') {
+			typ = RegExpandSZ
+		}
+		if err := key.SetString(name, v.Value, typ); err != nil {
 			return report, err
 		}
 		report.Applied = append(report.Applied, name)
 	}
 	sort.Strings(report.Applied)
-
-	for _, name := range previouslyApplied {
-		if _, keep := desired[strings.ToUpper(strings.TrimSpace(name))]; keep {
-			continue
-		}
-		if _, exists := spelling[strings.ToUpper(name)]; !exists {
-			continue
-		}
-		if err := key.DeleteValue(spelling[strings.ToUpper(name)]); err != nil {
-			if IsAccessDenied(err) {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("无权限删除残留变量 %s，请手动清理", name))
-				continue
-			}
-			return report, err
-		}
-		report.Stale = append(report.Stale, name)
-	}
-	sort.Strings(report.Stale)
 	return report, nil
-}
-
-func valueTypeFor(existing []EnvEntry, upper, value string) uint32 {
-	for _, entry := range existing {
-		if strings.ToUpper(entry.Name) == upper {
-			if entry.Type == RegExpandSZ && strings.ContainsRune(value, '%') {
-				return RegExpandSZ
-			}
-			return RegSZ
-		}
-	}
-	return RegSZ
 }
 
 func (s *EnvStore) path() string {

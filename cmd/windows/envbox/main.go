@@ -209,7 +209,7 @@ func main() {
 	if err := service.StartupMaintenance(); err != nil {
 		// Not fatal: the window still works and the next launch retries, but the
 		// failure must leave a trace because stderr goes nowhere.
-		writeStartupLog("更新清理失败：" + apperr.User(err))
+		writeStartupLog("启动清理失败：" + apperr.User(err))
 	}
 	go service.AutoCheckIfDue()
 

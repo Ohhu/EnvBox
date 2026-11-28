@@ -54,6 +54,36 @@ func TestCheckFindsNewerRelease(t *testing.T) {
 	}
 }
 
+func TestCheckBeforeDownloadRetainsAvailableRelease(t *testing.T) {
+	service, _ := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", "release-v2")
+		releaseHandler(t, "v2.0.0", "https://example.invalid/setup.exe")(w, r)
+	})
+	for step := range 2 {
+		got, err := service.Check(context.Background())
+		if err != nil || got.Version != "2.0.0" {
+			t.Fatalf("check %d: %+v %v", step, got, err)
+		}
+	}
+	service.Current = "2.0.0"
+	for range 2 {
+		if _, err := service.Check(context.Background()); !errors.Is(err, ErrNoUpdate) {
+			t.Fatal(err)
+		}
+	}
+	if settings.Load().Update.LastResult != "not-modified" {
+		t.Fatal("same installed version should reuse validated ETag")
+	}
+	service.Current = "1.1.0"
+	if _, err := service.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckReportsUpToDate(t *testing.T) {
 	service, _ := newTestService(t, releaseHandler(t, "v1.0.0", "https://example.invalid/x.exe"))
 	if _, err := service.Check(context.Background()); !errors.Is(err, ErrNoUpdate) {

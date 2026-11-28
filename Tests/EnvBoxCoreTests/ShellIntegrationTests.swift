@@ -56,15 +56,28 @@ struct ShellIntegrationTests {
         #expect(preserved == original)
     }
 
+    @Test func retiresLegacyPolicyAndOrphanSnapshot() async throws {
+        let home = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let service = ShellIntegrationService(homeDirectory: home)
+        try FileManager.default.createDirectory(at: service.activationDirectoryURL, withIntermediateDirectories: true)
+        let files = [service.activationURL, service.activationDirectoryURL.appendingPathComponent("mcp.json")]
+        for url in files { try Data("synthetic".utf8).write(to: url) }
+        try await service.retireLegacyFiles(hasActiveProfile: false)
+        for url in files { #expect(!FileManager.default.fileExists(atPath: url.path)) }
+    }
+
     @Test func activationScriptEscapesValuesAndClearsStaleKeys() async throws {
         let home = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: home) }
         let service = ShellIntegrationService(homeDirectory: home, environment: ["SHELL": "/bin/zsh"])
         let profile = sampleProfile()
-        let url = try await service.writeActivationScript(profile: profile, staleKeys: ["REMOVED"])
+        let url = try await service.writeActivationScript(profile: profile, staleKeys: ["REMOVED", "API_TOKEN"])
         let content = try String(contentsOf: url, encoding: .utf8)
         #expect(content.contains("unset REMOVED"))
-        #expect(content.contains("export API_TOKEN='secret'\\''with $pecial"))
+        #expect(content.contains("unset API_TOKEN"))
+        #expect(!content.contains("export API_TOKEN=") && !content.contains("$pecial"))
+        #expect(content.contains("export API_BASE_URL='https://example.test'"))
         #expect(!content.contains("DISABLED_FLAG"))
         let permissions = try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
         #expect(permissions?.intValue == 0o600)

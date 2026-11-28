@@ -8,16 +8,17 @@
 // inherits the parent process environment and would keep stale values. Dot-sourcing
 // %LOCALAPPDATA%\EnvBox\active.ps1 from $PROFILE fixes that case.
 //
-// The activation file is plaintext by necessity (PowerShell has to read it),
-// exactly like active.zsh on macOS. That boundary is documented, not hidden.
+// The plaintext activation file may only contain enabled, non-sensitive entries.
 package shell
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Ohhu/EnvBox/internal/core/model"
 	"github.com/Ohhu/EnvBox/internal/windows/fsx"
@@ -101,8 +102,9 @@ func (i *Integration) Status() Status {
 		ActivationPath: i.activationPath(),
 		ShellName:      shellName,
 	}
-	if data, err := os.ReadFile(profilePath); err == nil && len(data) <= maxProfileBytes {
-		status.Installed = strings.Contains(string(data), MarkerStart)
+	if data, err := readProfile(profilePath); err == nil {
+		block, err := scanProfile(data)
+		status.Installed = err == nil && block.start >= 0
 	}
 	if _, err := os.Stat(status.ActivationPath); err == nil {
 		status.HasActiveSnapshot = true
@@ -110,17 +112,41 @@ func (i *Integration) Status() Status {
 	return status
 }
 
-// WriteActivation overwrites active.ps1 with the profile's enabled variables.
+// SyncActivation clears an orphaned snapshot when there is no active profile.
+func (i *Integration) SyncActivation(profile *model.EnvProfile) error {
+	if profile == nil {
+		return i.RemoveActivation()
+	}
+	return i.WriteActivation(*profile)
+}
+
+// WriteActivation replaces active.ps1 with enabled public entries only.
 func (i *Integration) WriteActivation(profile model.EnvProfile) error {
 	var sb strings.Builder
-	sb.WriteString("# EnvBox 激活快照 —— 由 EnvBox 生成，请勿手工编辑\n")
-	sb.WriteString("# Generation: " + profile.Fingerprint()[:12] + "\n")
-	sb.WriteString("# Updated: " + model.Now().Format("2006-01-02T15:04:05Z07:00") + "\n")
-	for _, v := range profile.EnabledVariables() {
-		sb.WriteString("$env:" + v.TrimmedKey() + " = " + quotePowerShell(v.Value) + "\n")
+	sb.WriteString("# EnvBox activation snapshot\r\n")
+	sb.WriteString("# Generation: " + profile.Fingerprint()[:12] + "\r\n")
+	sb.WriteString("# Updated: " + model.Now().Format("2006-01-02T15:04:05Z07:00") + "\r\n")
+	var err error
+	for _, v := range profile.PublicVariables() {
+		key := v.TrimmedKey()
+		if !model.IsValidKey(key) {
+			err = errors.New("shell: 变量名不合法，无法生成快照")
+			break
+		}
+		fmt.Fprintf(&sb, "$env:%s = %s\r\n", key, utf8Expression(v.Value))
 	}
-
-	return fsx.WriteFileAtomic(i.activationPath(), []byte(sb.String()), 0o600)
+	if err == nil {
+		err = fsx.WriteFileAtomic(i.activationPath(), []byte(sb.String()), 0o600)
+	}
+	if err != nil {
+		// An older snapshot could still contain secrets. Try to unlink it even if
+		// the replacement failed; never report a successful refresh.
+		if cleanup := i.RemoveActivation(); cleanup != nil {
+			return errors.Join(err, fmt.Errorf("shell: 删除旧快照失败：%w", cleanup))
+		}
+		return err
+	}
+	return nil
 }
 
 // RemoveActivation deletes the snapshot; removing when absent is fine.
@@ -132,103 +158,159 @@ func (i *Integration) RemoveActivation() error {
 	return nil
 }
 
-// Install adds the managed block to $PROFILE.
-func (i *Integration) Install() error {
-	profilePath, _ := i.resolvedProfilePath()
-	if profilePath == "" {
-		return errors.New("shell: 找不到用户目录，无法写入 PowerShell 配置")
-	}
-	existing, err := readProfile(profilePath)
-	if err != nil {
-		return err
-	}
-	if hasMalformedBlock(existing) {
-		return errors.New("shell: $PROFILE 里的 EnvBox 标记不完整，已拒绝修改，请手工修复")
-	}
+// Install adds or replaces only the managed block in $PROFILE.
+func (i *Integration) Install() error { return i.editProfile(true) }
 
-	lines := removeBlock(existing)
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) > 0 {
-		lines = append(lines, "")
-	}
-	snapshot := quotePowerShell(i.activationPath())
-	lines = append(lines,
-		MarkerStart,
-		"if (Test-Path "+snapshot+") { . "+snapshot+" }",
-		MarkerEnd,
-	)
+func (i *Integration) Uninstall() error { return i.editProfile(false) }
 
-	if err := os.MkdirAll(filepath.Dir(profilePath), 0o700); err != nil {
-		return err
-	}
-	return fsx.WriteFileAtomic(profilePath, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
-}
-
-// Uninstall removes the managed block from $PROFILE.
-func (i *Integration) Uninstall() error {
-	profilePath, _ := i.resolvedProfilePath()
-	if profilePath == "" {
-		return nil
-	}
-	existing, err := readProfile(profilePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+func (i *Integration) editProfile(install bool) error {
+	path, _ := i.resolvedProfilePath()
+	if path == "" {
+		if !install {
 			return nil
 		}
+		return errors.New("shell: 找不到用户目录，无法写入 PowerShell 配置")
+	}
+	text, err := readProfile(path)
+	if err != nil {
 		return err
 	}
-	if !strings.Contains(existing, MarkerStart) {
+	block, err := scanProfile(text)
+	if err != nil {
+		return err
+	}
+	next := block.splice(text, i.activationPath(), install)
+	if next == text {
 		return nil
 	}
-	if hasMalformedBlock(existing) {
-		return errors.New("shell: $PROFILE 里的 EnvBox 标记不完整，已拒绝修改，请手工修复")
+	if len(next) > maxProfileBytes {
+		return fmt.Errorf("shell: 修改后的 $PROFILE 超过 %d 字节", maxProfileBytes)
 	}
-	lines := removeBlock(existing)
-	return fsx.WriteFileAtomic(profilePath, []byte(strings.Join(lines, "\n")), 0o600)
+	if install {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+	}
+	return fsx.WriteFileAtomic(path, []byte(next), 0600)
 }
 
 func readProfile(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		return "", err
+	data, err := fsx.ReadFileLimited(path, maxProfileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	if len(data) > maxProfileBytes {
+	if errors.Is(err, fsx.ErrTooLarge) {
 		return "", fmt.Errorf("shell: $PROFILE 超过 %d 字节，拒绝修改", maxProfileBytes)
 	}
-	return string(data), nil
+	return string(data), err
 }
 
-func hasMalformedBlock(content string) bool {
-	return strings.Contains(content, MarkerStart) != strings.Contains(content, MarkerEnd)
+const utf8BOM = "\xef\xbb\xbf"
+
+// Records ownership of the one separator needed when appending to an unterminated file.
+const separatorNote = "# EnvBox: inserted the preceding line ending"
+
+var errMarkers = errors.New("shell: $PROFILE 的 EnvBox 起止标记必须单独成行且只配对一次，未修改原文件")
+
+type profileBlock struct {
+	start, end      int // byte offsets, including the closing marker's terminator (if any)
+	eol, closingEOL string
+	addedSeparator  bool
 }
 
-// removeBlock drops everything between the markers, inclusive.
-func removeBlock(content string) []string {
-	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines))
-	skipping := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == MarkerStart:
-			skipping = true
-		case trimmed == MarkerEnd:
-			skipping = false
-		case skipping:
-			// drop managed lines
+func scanProfile(text string) (profileBlock, error) {
+	b := profileBlock{start: -1, end: -1}
+	if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 || (len(text) >= 4 && strings.HasPrefix(text, "+/v") && strings.ContainsRune("89+/", rune(text[3]))) {
+		return b, errors.New("shell: $PROFILE 不是支持的 UTF-8 文本，未修改原文件；请先另存为 UTF-8")
+	}
+	pos := 0
+	if strings.HasPrefix(text, utf8BOM) {
+		pos = len(utf8BOM)
+	}
+	var firstEOL string
+	bodyStart := -1
+	for pos < len(text) {
+		rest := text[pos:]
+		line, eol := rest, ""
+		if n := strings.IndexAny(rest, "\r\n"); n >= 0 {
+			line = rest[:n]
+			eol = rest[n : n+1]
+			if strings.HasPrefix(rest[n:], "\r\n") {
+				eol = "\r\n"
+			}
+		}
+		next := pos + len(line) + len(eol)
+		if firstEOL == "" {
+			firstEOL = eol
+		}
+		switch strings.Trim(line, " \t") {
+		case MarkerStart:
+			if b.start >= 0 {
+				return b, errMarkers
+			}
+			b.start, b.eol, bodyStart = pos, eol, next
+		case MarkerEnd:
+			if b.start < 0 || b.end >= 0 {
+				return b, errMarkers
+			}
+			b.end, b.closingEOL = next, eol
 		default:
-			out = append(out, line)
+			if pos == bodyStart && line == separatorNote {
+				b.addedSeparator = true
+			}
+		}
+		pos = next
+	}
+	if b.start >= 0 && b.end < 0 {
+		return b, errMarkers
+	}
+	if b.eol == "" {
+		b.eol = firstEOL
+	}
+	if b.eol == "" {
+		b.eol = "\r\n"
+	}
+	return b, nil
+}
+
+func (b profileBlock) splice(text, path string, install bool) string {
+	if !install {
+		if b.start < 0 {
+			return text
+		}
+		prefix := text[:b.start]
+		// If other lines have since been appended, keep them on separate lines.
+		if b.addedSeparator && b.end == len(text) {
+			if strings.HasSuffix(prefix, "\r\n") {
+				prefix = prefix[:len(prefix)-2]
+			} else if strings.HasSuffix(prefix, "\n") || strings.HasSuffix(prefix, "\r") {
+				prefix = prefix[:len(prefix)-1]
+			}
+		}
+		return prefix + text[b.end:]
+	}
+	var prefix, suffix string
+	if b.start >= 0 {
+		prefix, suffix = text[:b.start], text[b.end:]
+	} else {
+		prefix = text
+		b.closingEOL = b.eol
+		b.addedSeparator = strings.TrimPrefix(text, utf8BOM) != "" && !strings.HasSuffix(text, "\n") && !strings.HasSuffix(text, "\r")
+		if b.addedSeparator {
+			prefix += b.eol
 		}
 	}
-	return out
+	body := MarkerStart + b.eol
+	if b.addedSeparator {
+		body += separatorNote + b.eol
+	}
+	pathValue := "(" + utf8Expression(path) + ")"
+	body += "if ([System.IO.File]::Exists(" + pathValue + ")) { . " + pathValue + " }" + b.eol + MarkerEnd + b.closingEOL
+	return prefix + body + suffix
 }
 
-// quotePowerShell renders a literal single-quoted string, doubling embedded quotes.
-func quotePowerShell(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+// The expression is ASCII on both Windows PowerShell 5.1 and pwsh.
+// Only Base64 enters the quoted token; decoding does not evaluate its contents.
+func utf8Expression(value string) string {
+	return "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + base64.StdEncoding.EncodeToString([]byte(value)) + "'))"
 }

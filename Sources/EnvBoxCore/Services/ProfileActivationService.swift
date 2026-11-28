@@ -14,111 +14,88 @@ public struct ActivationReport: Sendable {
     }
 }
 
-/// Applies a profile to the current user's launchd domain and writes the shell activation file.
+/// Applies public variables to the user's launchd domain. Compensation only touches
+/// successful writes; retired keys are deliberately not republished on failure.
 public actor ProfileActivationService {
-    private let launchctlURL: URL
+    typealias Run = @Sendable ([String], TimeInterval) async throws -> ProcessResult
+    private let run: Run
     private let shellIntegration: ShellIntegrationService
 
-    public init(
-        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),
-        shellIntegration: ShellIntegrationService
-    ) {
-        self.launchctlURL = launchctlURL
+    public init(launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"), shellIntegration: ShellIntegrationService) {
         self.shellIntegration = shellIntegration
+        self.run = { args, timeout in
+            try await ProcessRunner.run(executable: launchctlURL, arguments: args, timeout: timeout, environment: [:])
+        }
     }
 
-    public func activate(
-        profile: EnvProfile,
-        previousAppliedKeys: [String],
-        writeShellActivation: Bool = true
-    ) async throws -> ActivationReport {
+    init(shellIntegration: ShellIntegrationService, run: @escaping Run) {
+        self.shellIntegration = shellIntegration
+        self.run = run
+    }
+
+    private func invoke(_ args: [String], before deadline: TimeInterval) async throws -> ProcessResult {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { throw EnvBoxError.activationFailed("操作超时，请重新应用配置") }
+        let result = try await run(args, remaining)
+        if result.timedOut { throw EnvBoxError.activationFailed("launchctl 超时，请重新应用配置") }
+        return result
+    }
+
+    private func change(_ key: String, to value: String?, before deadline: TimeInterval) async throws {
+        let args = value.map { ["setenv", key, $0] } ?? ["unsetenv", key]
+        let result = try await invoke(args, before: deadline)
+        guard result.status == 0 else { throw EnvBoxError.activationFailed("无法修改 \(key)（状态码 \(result.status)）") }
+    }
+
+    private func previousValue(_ key: String, before deadline: TimeInterval) async throws -> String? {
+        let result = try await invoke(["getenv", key], before: deadline)
+        // launchctl reports ESRCH for an unset name; some versions succeed with no output.
+        if result.status == 3 || (result.status == 0 && result.stdout.isEmpty) { return nil }
+        guard result.status == 0, result.stdout.last == 0x0a,
+              let value = String(data: result.stdout.dropLast(), encoding: .utf8) else {
+            throw EnvBoxError.activationFailed("无法读取 \(key) 的原值，未覆盖此项")
+        }
+        return value // strip only launchctl's own newline, not a value's whitespace
+    }
+
+    public func activate(profile: EnvProfile, previousAppliedKeys: [String], writeShellActivation: Bool = true) async throws -> ActivationReport {
         let normalized = profile.normalized
-        try EnvBoxValidation.validate(profile: normalized)
-        try EnvBoxValidation.validateNoDuplicateKeys(normalized.enabledVariables)
+        try EnvBoxValidation.validate(profile: profile)
         for key in previousAppliedKeys { try EnvBoxValidation.validateKey(key) }
-
-        let enabled = normalized.enabledVariables.sorted { $0.trimmedKey < $1.trimmedKey }
-        let enabledKeys = enabled.map { $0.trimmedKey }
-        let enabledSet = Set(enabledKeys)
-        let staleKeys = Array(Set(previousAppliedKeys).subtracting(enabledSet)).sorted()
-        let script = try Self.makeLaunchctlScript(enabled: enabled, staleKeys: staleKeys)
-
-        let result = try await ProcessRunner.run(
-            executable: URL(fileURLWithPath: "/bin/sh"),
-            arguments: ["-s"],
-            input: Data(script.utf8),
-            timeout: 60
-        )
-
-        if result.timedOut {
-            await Self.bestEffortCleanup(keys: enabledKeys)
-            throw EnvBoxError.activationFailed("系统环境写入超时，已尝试回收本次写入")
-        }
-        if result.status != 0 {
-            let message = String(decoding: result.stderr.prefix(400), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            await Self.bestEffortCleanup(keys: enabledKeys)
-            throw EnvBoxError.activationFailed(message.isEmpty ? "launchctl 返回状态码 \(result.status)，已尝试回收本次写入" : message)
-        }
-
-        var warnings: [String] = []
-        var scriptURL: URL?
-        if writeShellActivation {
-            do {
-                scriptURL = try await shellIntegration.writeActivationScript(profile: normalized, staleKeys: staleKeys)
-            } catch {
-                warnings.append("系统环境已应用，但 Shell 激活文件写入失败：\(error.localizedDescription)")
+        let enabled = normalized.publicVariables.sorted { $0.trimmedKey < $1.trimmedKey }
+        let keys = enabled.map(\.trimmedKey)
+        let stale = Set(previousAppliedKeys).subtracting(keys).sorted()
+        try await shellIntegration.removeActivationScript()
+        let deadline = ProcessInfo.processInfo.systemUptime + 60
+        var changed: [(key: String, previous: String?)] = []
+        do {
+            for key in stale { try await change(key, to: nil, before: deadline) }
+            for variable in enabled {
+                let key = variable.trimmedKey
+                let previous = try await previousValue(key, before: deadline)
+                try await change(key, to: variable.value, before: deadline)
+                changed.append((key, previous))
             }
+            let url: URL?
+            if writeShellActivation { url = try await shellIntegration.writeActivationScript(profile: normalized, staleKeys: stale) }
+            else { url = nil }
+            return ActivationReport(appliedKeys: keys, staleKeys: stale, activationScriptURL: url, warnings: [])
+        } catch {
+            let rollbackDeadline = ProcessInfo.processInfo.systemUptime + 30
+            var incomplete = false
+            for item in changed.reversed() {
+                do { try await change(item.key, to: item.previous, before: rollbackDeadline) }
+                catch { incomplete = true }
+            }
+            if incomplete { throw EnvBoxError.activationFailed("\(error.localizedDescription)；部分变量未能恢复，请重新应用或停用配置") }
+            throw error
         }
-
-        return ActivationReport(
-            appliedKeys: enabledKeys,
-            staleKeys: staleKeys,
-            activationScriptURL: scriptURL,
-            warnings: warnings
-        )
     }
 
     public func deactivate(keys: [String]) async throws {
         for key in keys { try EnvBoxValidation.validateKey(key) }
-        if !keys.isEmpty {
-            let script = try Self.makeLaunchctlScript(enabled: [], staleKeys: keys)
-            let result = try await ProcessRunner.run(
-                executable: URL(fileURLWithPath: "/bin/sh"),
-                arguments: ["-s"],
-                input: Data(script.utf8),
-                timeout: 30
-            )
-            if result.timedOut { throw EnvBoxError.activationFailed("系统环境清理超时") }
-            if result.status != 0 {
-                let message = String(decoding: result.stderr.prefix(400), as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                throw EnvBoxError.activationFailed(message.isEmpty ? "launchctl 清理失败" : message)
-            }
-        }
         try await shellIntegration.removeActivationScript()
-    }
-
-    private static func bestEffortCleanup(keys: [String]) async {
-        let unique = Array(Set(keys)).sorted()
-        guard !unique.isEmpty else { return }
-        guard let script = try? makeLaunchctlScript(enabled: [], staleKeys: unique) else { return }
-        _ = try? await ProcessRunner.run(
-            executable: URL(fileURLWithPath: "/bin/sh"),
-            arguments: ["-s"],
-            input: Data(script.utf8),
-            timeout: 30
-        )
-    }
-
-    public static func makeLaunchctlScript(enabled: [EnvVariable], staleKeys: [String]) throws -> String {
-        var lines = ["#!/bin/sh", "set -e"]
-        for key in staleKeys {
-            lines.append(try ShellEscaping.launchctlUnsetenvLine(key: key))
-        }
-        for variable in enabled {
-            lines.append(try ShellEscaping.launchctlSetenvLine(variable))
-        }
-        return lines.joined(separator: "\n") + "\n"
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        for key in Set(keys).sorted() { try await change(key, to: nil, before: deadline) }
     }
 }

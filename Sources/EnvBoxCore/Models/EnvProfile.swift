@@ -47,6 +47,9 @@ public struct EnvProfile: Identifiable, Codable, Hashable, Sendable {
         variables.filter(\.isEnabled)
     }
 
+    /// The only entries that may be published to launchd, a shell file, or a child environment.
+    public var publicVariables: [EnvVariable] { variables.filter { $0.isEnabled && !$0.isSecret } }
+
     public var secretCount: Int {
         variables.lazy.filter(\.isSecret).count
     }
@@ -75,10 +78,10 @@ public struct EnvProfile: Identifiable, Codable, Hashable, Sendable {
         return copy
     }
 
-    /// A stable, non-reversible digest of the enabled environment.
+    /// A stable digest of the published (non-secret) environment.
     public func fingerprint() -> String {
         var canonical = "EnvBoxProfileV1\n"
-        for variable in enabledVariables.sorted(by: { $0.trimmedKey < $1.trimmedKey }) {
+        for variable in publicVariables.sorted(by: { $0.trimmedKey < $1.trimmedKey }) {
             let key = variable.trimmedKey
             canonical += "\(key.utf8.count):\(key)=\(variable.value.utf8.count):\(variable.value)\n"
         }
@@ -95,8 +98,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var autoClearSensitiveClipboard: Bool
     public var hasCompletedFirstApply: Bool
     public var shellIntegrationEnabled: Bool
-    public var mcpEnabled: Bool
-    public var mcpAllowReveal: Bool
     public var launchAtLogin: Bool
     public var hasAcknowledgedRestartHint: Bool
 
@@ -108,8 +109,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoClearSensitiveClipboard: Bool = true,
         hasCompletedFirstApply: Bool = false,
         shellIntegrationEnabled: Bool = false,
-        mcpEnabled: Bool = false,
-        mcpAllowReveal: Bool = false,
         launchAtLogin: Bool = true,
         hasAcknowledgedRestartHint: Bool = false
     ) {
@@ -120,8 +119,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.autoClearSensitiveClipboard = autoClearSensitiveClipboard
         self.hasCompletedFirstApply = hasCompletedFirstApply
         self.shellIntegrationEnabled = shellIntegrationEnabled
-        self.mcpEnabled = mcpEnabled
-        self.mcpAllowReveal = mcpAllowReveal
         self.launchAtLogin = launchAtLogin
         self.hasAcknowledgedRestartHint = hasAcknowledgedRestartHint
     }
@@ -134,8 +131,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case autoClearSensitiveClipboard
         case hasCompletedFirstApply
         case shellIntegrationEnabled
-        case mcpEnabled
-        case mcpAllowReveal
         case launchAtLogin
         case hasAcknowledgedRestartHint
     }
@@ -150,8 +145,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         autoClearSensitiveClipboard = try container.decodeIfPresent(Bool.self, forKey: .autoClearSensitiveClipboard) ?? defaults.autoClearSensitiveClipboard
         hasCompletedFirstApply = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedFirstApply) ?? defaults.hasCompletedFirstApply
         shellIntegrationEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled) ?? defaults.shellIntegrationEnabled
-        mcpEnabled = try container.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? defaults.mcpEnabled
-        mcpAllowReveal = try container.decodeIfPresent(Bool.self, forKey: .mcpAllowReveal) ?? defaults.mcpAllowReveal
         launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         hasAcknowledgedRestartHint = try container.decodeIfPresent(Bool.self, forKey: .hasAcknowledgedRestartHint) ?? defaults.hasAcknowledgedRestartHint
     }
@@ -205,6 +198,13 @@ public struct VaultPayload: Codable, Sendable, Equatable {
 
     public mutating func touch() {
         updatedAt = Date()
+    }
+
+    /// Retire only names EnvBox actually published, including those written by older releases.
+    public var retiredAppliedKeys: [String] {
+        guard let activeProfile else { return [] }
+        let writable = Set(activeProfile.publicVariables.map(\.trimmedKey))
+        return appliedKeys.filter { !writable.contains($0) }
     }
 
     public var isActiveProfilePending: Bool {

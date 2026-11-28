@@ -4,6 +4,8 @@
 
 function nowISO() { return new Date().toISOString(); }
 
+const MASK = "••••••••";
+
 function makeVariable(id, key, value, options) {
   const extra = options || {};
   return {
@@ -20,53 +22,13 @@ function makeVariable(id, key, value, options) {
 // The demo host pretends to be an installed build.
 const DEMO_HELPER = "C:\\Users\\dev\\AppData\\Local\\Programs\\EnvBox\\bin\\envbox.exe";
 
-// Mirrors internal/windows/mcp/wiring.go (and MCPPolicy.swift on macOS) so the
-// preview shows the same presets the real settings screen renders.
-function mcpClients(helper) {
-  const json = [
-    "{",
-    '  "mcpServers": {',
-    '    "envbox": {',
-    '      "command": ' + JSON.stringify(helper) + ",",
-    '      "args": ["mcp"]',
-    "    }",
-    "  }",
-    "}"
-  ].join("\n");
-  const claude = "claude mcp add envbox -- " + JSON.stringify(helper) + " mcp";
-  const dsh = [
-    "- insert:",
-    "    - id: envbox-mcp",
-    "      name: '@deepseek-ai/dsh-mcp-client'",
-    "      config:",
-    "        serverName: envbox",
-    "        transport: stdio",
-    "        command: " + helper,
-    "        args: [mcp]"
-  ].join("\n");
-  function preset(id, name, label, target, snippet) {
-    return {
-      id: id,
-      name: name,
-      snippetLabel: label,
-      snippet: snippet,
-      prompt: "将以下 MCP 服务器加入" + target + "，并调用 env_describe 验证。\n\n" + snippet
-    };
-  }
-  return [
-    preset("generic", "通用 JSON", "复制 JSON", "你当前的 MCP 配置", json),
-    preset("claudeCode", "Claude Code", "复制命令", "Claude Code 的 MCP 配置", claude),
-    preset("dsh", "DSH", "复制 YAML", "~/.dsh/cordis.patch.yml", dsh)
-  ];
-}
-
 function demoState() {
   return {
     version: "1.4.0",
     channel: "stable",
     installed: true,
     activeId: "p1",
-    appliedKeys: ["API_BASE_URL", "DATABASE_URL", "FEATURE_FLAGS", "HTTP_PROXY", "LOG_LEVEL", "NODE_ENV", "REDIS_URL", "SENTRY_DSN"],
+    appliedKeys: ["API_BASE_URL", "FEATURE_FLAGS", "HTTP_PROXY", "LOG_LEVEL", "NODE_ENV"],
     profiles: [
       {
         id: "p1",
@@ -123,7 +85,7 @@ function demoState() {
     ],
     system: [
       { key: "API_BASE_URL", value: "https://api.staging.envbox.dev/v2", kind: "string", sensitive: false, applied: true },
-      { key: "DATABASE_URL", value: "postgres://envbox:devpass@127.0.0.1:5432/envbox", kind: "string", sensitive: true, applied: true },
+      { key: "DATABASE_URL", value: "postgres://envbox:devpass@127.0.0.1:5432/envbox", kind: "string", sensitive: true, applied: false },
       { key: "EDITOR", value: "code --wait", kind: "string", sensitive: false, applied: false },
       { key: "FEATURE_FLAGS", value: "new-editor,fast-sync,command-palette", kind: "string", sensitive: false, applied: true },
       { key: "GOPATH", value: "C:\\Users\\dev\\go", kind: "path", sensitive: false, applied: false },
@@ -136,7 +98,7 @@ function demoState() {
       { key: "NODE_OPTIONS", value: "--max-old-space-size=4096", kind: "string", sensitive: false, applied: false },
       { key: "PATH", value: "%USERPROFILE%\\bin;%APPDATA%\\npm;C:\\Program Files\\nodejs", kind: "expand", sensitive: false, applied: false },
       { key: "PNPM_HOME", value: "%LOCALAPPDATA%\\pnpm", kind: "expand", sensitive: false, applied: false },
-      { key: "REDIS_URL", value: "redis://127.0.0.1:6379/0", kind: "string", sensitive: true, applied: true },
+      { key: "REDIS_URL", value: "redis://127.0.0.1:6379/0", kind: "string", sensitive: true, applied: false },
       { key: "SHELL", value: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", kind: "path", sensitive: false, applied: false },
       { key: "SSH_AUTH_SOCK", value: "\\\\.\\pipe\\openssh-ssh-agent", kind: "string", sensitive: false, applied: false },
       { key: "TERM", value: "xterm-256color", kind: "string", sensitive: false, applied: false }
@@ -145,9 +107,8 @@ function demoState() {
     update: { current: "1.4.0", available: "", signing: true, canInstall: false, notes: "", pending: "", htmlUrl: "https://github.com/Ohhu/EnvBox/releases" },
     shell: { installed: true, profilePath: "%USERPROFILE%\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1" },
     autostart: { enabled: true },
-    mcp: { enabled: true, allowReveal: false },
-    mcpCommand: DEMO_HELPER + " mcp",
-    mcpClients: mcpClients(DEMO_HELPER),
+    cliPath: DEMO_HELPER,
+    skillPath: "C:\\Users\\dev\\AppData\\Local\\Programs\\EnvBox\\skills\\envbox\\SKILL.md",
     warning: ""
   };
 }
@@ -170,7 +131,10 @@ export class DemoBackend {
   }
 
   async state() {
-    return structuredClone(this.data);
+    const state = structuredClone(this.data);
+    for (const p of state.profiles) for (const v of p.variables) if (v.secret && v.value) v.value = MASK;
+    for (const v of state.system) if (v.sensitive) v.value = MASK;
+    return state;
   }
 
   async dispatch(action, payload) {
@@ -185,7 +149,7 @@ export class DemoBackend {
       data.profiles.forEach(function (item) { item.active = false; });
       profile.active = true;
       data.activeId = profile.id;
-      data.appliedKeys = profile.variables.filter(function (v) { return v.enabled; }).map(function (v) { return v.key; });
+      data.appliedKeys = profile.variables.filter(function (v) { return v.enabled && !v.secret; }).map(function (v) { return v.key; });
       message = "已应用 " + profile.name + "（" + data.appliedKeys.length + " 个变量）";
     } else if (action === "deactivate") {
       data.profiles.forEach(function (item) { item.active = false; });
@@ -207,6 +171,13 @@ export class DemoBackend {
       } else {
         const index = data.profiles.findIndex(function (p) { return p.id === incoming.id; });
         const copy = structuredClone(incoming);
+        // A masked value coming back means "unchanged", the same rule both hosts use.
+        copy.variables = copy.variables.map(function (variable) {
+          if (variable.value !== MASK || index < 0) return variable;
+          const previous = data.profiles[index].variables.find(function (item) { return item.id === variable.id; });
+          if (previous) variable.value = previous.value;
+          return variable;
+        });
         copy.name = name;
         copy.updatedAt = nowISO();
         if (index >= 0) {
@@ -220,7 +191,7 @@ export class DemoBackend {
         message = "配置已保存";
       }
     } else if (action === "reveal" && payload) {
-      let found = null;
+      let found = payload.systemKey ? data.system.find(function (item) { return item.key === payload.systemKey; }) : null;
       data.profiles.forEach(function (p) {
         p.variables.forEach(function (v) { if (v.id === payload.id) found = v; });
       });
@@ -247,10 +218,6 @@ export class DemoBackend {
     } else if (action === "shell-uninstall") {
       data.shell.installed = false;
       message = "Shell 集成已移除";
-    } else if (action === "set-mcp" && payload) {
-      data.mcp.enabled = Boolean(payload.enabled);
-      data.mcp.allowReveal = Boolean(payload.allowReveal);
-      message = "MCP 设置已更新";
     } else if (action === "update-check") {
       data.settings.lastCheckAt = nowISO();
       data.settings.lastResult = "up-to-date";
@@ -286,7 +253,7 @@ export class DemoBackend {
         ok: true,
         message: "",
         pick: { name: "envbox-20261109-143000.envbox", bytes: 2048 },
-        state: structuredClone(this.data)
+        state: await this.state()
       };
     } else if (action === "import") {
       message = "演示模式下不导入文件";
@@ -299,6 +266,6 @@ export class DemoBackend {
       ok = false;
     }
 
-    return { ok: ok, message: message, value: value, focus: focus, state: structuredClone(this.data) };
+    return { ok: ok, message: message, value: value, focus: focus, state: await this.state() };
   }
 }

@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-    构建 EnvBox for Windows（GUI 可执行文件 + CLI/MCP 可执行文件）。
+    构建 EnvBox for Windows（GUI 可执行文件 + CLI 可执行文件）。
 
 .DESCRIPTION
     与 Scripts/macos/build-app.sh 对齐：校验 VERSION、从 git 取构建号、把版本信息注入二进制。
@@ -8,7 +8,7 @@
       * 版本通过 -ldflags -X 注入 internal/core/buildinfo（GUI、CLI、文件属性三处一致）
       * Windows 文件属性（资源版本信息、图标、UAC/DPI 清单）由 wails3 generate syso 嵌入，
         版本号来自渲染后的临时副本，仓库里的 build/windows/info.json 模板不被改写
-      * GUI 用 -H windowsgui（不弹控制台）；CLI 不加该参数（MCP 走 stdio，必须保留控制台接口）
+      * GUI 用 -H windowsgui（不弹控制台）；CLI 不加该参数（CLI 保留标准输入输出）
 
 .PARAMETER Arch
     只发 x64，这里固定 amd64。纯 Go 编译，CGO_ENABLED=0，不需要 mingw。
@@ -189,7 +189,7 @@ $guiLdflags = ((@('-H windowsgui') + $stripFlags + @('-buildid=') + $VersionLdfl
 & go build @CommonFlags -ldflags $guiLdflags -o $GuiExe ./cmd/windows/envbox
 if ($LASTEXITCODE -ne 0) { throw "GUI 编译失败（exit $LASTEXITCODE）" }
 
-Write-Step "编译 CLI / MCP → dist/$(Split-Path -Leaf $CliExe)"
+Write-Step "编译 CLI → dist/$(Split-Path -Leaf $CliExe)"
 $cliLdflags = (($stripFlags + @('-buildid=') + $VersionLdflags) -join ' ')
 & go build @CommonFlags -ldflags $cliLdflags -o $CliExe ./cmd/windows/envbox-cli
 if ($LASTEXITCODE -ne 0) { throw "CLI 编译失败（exit $LASTEXITCODE）" }

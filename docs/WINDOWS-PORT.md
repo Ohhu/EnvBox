@@ -64,7 +64,7 @@ Wails v3 支持系统托盘与多窗口，接入后可省掉 macOS 侧 `NSStatus
 | 导入导出 | PBKDF2-HMAC-SHA256 600k + AES-256-GCM | 同参数；`.envbox` 双向可用：界面导出，`envbox import <file.envbox> --password <密码>` 导入 |
 | Shell 集成 | `~/.zshrc` 受管片段 + `active.zsh` | PowerShell `$PROFILE` 受管片段；cmd 的 AutoRun 尚未实现；Windows Terminal 直接读注册表，无需处理 |
 | 托盘快速切换 | `NSStatusItem` | 已实现：Wails v3 Systray，菜单列全部配置、勾选当前项、停用、退出 |
-| MCP stdio server | Swift `envbox` helper | 同一份 Go 代码编出 `envbox.exe`（约 5 MB 单文件），比 macOS 侧更省事 |
+| 敏感值调用 | 本机 CLI 从加密库取值，通过 stdin 交给指定程序 | 同一套 `envbox exec --secret-stdin KEY -- PROGRAM`；两端共用随包分发的 skill |
 | 敏感剪贴板 | `NSPasteboard` 私有类型 + 45 秒清空 | 未实现（计划用 `ExcludeClipboardContentFromMonitorProcessing` + 45 秒清空） |
 | 单实例 | — | `CreateMutexW`，第二个实例静默退出 |
 
@@ -88,9 +88,9 @@ UI 路线已定：**Wails v3**。理由不是性能，而是这个产品的界�
 ```text
 go.mod                       根模块；引擎与 Windows 实现同模块，宿主只多一个 Wails 依赖
 internal/core/               与宿主无关的引擎：model、cryptox、portable、apperr、buildinfo
-internal/windows/            Windows 实现：注册表、配置库、PowerShell、MCP、更新
+internal/windows/            Windows 实现：注册表、配置库、PowerShell、受限命令执行、更新
 cmd/windows/envbox/          GUI 宿主（Wails v3 + /api/state、/api/dispatch 两个 JSON 端点）
-cmd/windows/envbox-cli/      CLI + MCP stdio server（安装到 <install>\bin\envbox.exe）
+cmd/windows/envbox-cli/      本地 CLI（安装到 <install>\bin\envbox.exe）
 shared/ui/assets/            界面单源，Windows 与 macOS 共用同一批文件
 ```
 
@@ -105,13 +105,12 @@ shared/ui/assets/            界面单源，Windows 与 macOS 共用同一批文
 | `internal/core/portable` | 完成 | 导出→导入往返、错密码、密文篡改、迭代次数降级、AAD 钉死 |
 | `internal/windows/vault` | 完成 | 磁盘上无明文、密钥丢失/不匹配报错、原子写 |
 | `internal/windows/winsys` | 完成 | 注册表往返、`REG_EXPAND_SZ` 类型保真、空值与缺失区分、Apply 清理旧键、Run 键、DPAPI、单实例 |
-| `internal/windows/appenv` | 完成 | describe 不含明文、大小写不敏感查找、环境合并去重、exec 退出码与输出截断 |
+| `internal/windows/appenv` | 完成 | describe 不含明文、大小写不敏感查找、敏感项 stdin 通道、继承环境去敏 |
 | `internal/windows/apply` | 完成（单测） | 记录 activeProfile/appliedKeys/指纹、切换时下发旧键、注册表失败不写库、广播失败只警告、deactivate 清空 |
 | `internal/windows/shell` | 完成 | active.ps1 引号转义（单引号加倍）、`$PROFILE` 受管片段幂等安装/卸载、标记残缺时拒绝修改 |
-| `internal/windows/mcp` | 完成 | initialize / tools/list / tools/call、通知不回复、策略关闭时拒绝、requiredKeys 前置校验、reveal 需显式开启 |
 | `internal/windows/settings` | 完成 | 更新开关默认值与归一化、`DueForCheck` 时间窗口、原子写 |
 | `internal/windows/update` | 完成 | 发布解析、版本比较、双源摘要、Authenticode 指纹、待安装记录 |
-| `cmd/windows/envbox-cli` | 完成 | `version` / `profiles` / `describe` / `apply` / `deactivate` / `exec` / `mcp` / `policy` / `shell` / `update` / `import` / `uninstall-cleanup`（`update` 与界面共用「开发态拒绝」门禁） |
+| `cmd/windows/envbox-cli` | 完成 | `version` / `profiles` / `describe` / `apply` / `deactivate` / `exec` / `shell` / `update` / `import` / `uninstall-cleanup`（`update` 与界面共用「开发态拒绝」门禁） |
 | `cmd/windows/envbox` | 完成 | Wails v3 窗口、单实例、JSON API；三屏界面已截图验证 |
 
 三个只有在本机才会踩到的坑（都已修）：
@@ -126,7 +125,7 @@ shared/ui/assets/            界面单源，Windows 与 macOS 共用同一批文
   （异步、立即返回；全仓只用这一个实现），`apply` 外层另加 5 秒硬超时兜底。
 
 开发态开关（仅 `buildinfo.Channel != "production"` 生效，发布版忽略）：
-`ENVBOX_CONFIG_DIR`（配置库/mcp.json/active.ps1 位置）、`ENVBOX_ENV_KEY`（环境变量注册表键）、
+`ENVBOX_CONFIG_DIR`（配置库/active.ps1 位置）、`ENVBOX_ENV_KEY`（环境变量注册表键）、
 `ENVBOX_SKIP_BROADCAST`（跳过广播）、`ENVBOX_START_VIEW`（指定首屏，截图用）。`tools/devseed` 用它生成演示配置库。
 
 ## 工期（单人）
@@ -174,7 +173,7 @@ shared/ui/assets/            界面单源，Windows 与 macOS 共用同一批文
 
 打包阶段暴露了一个只有到 Windows 才会碰上的坑：NTFS 大小写不敏感，GUI 的 `EnvBox.exe` 与 CLI 的
 `envbox.exe` 不能同目录共存（第一版打包脚本因此让产物里的 CLI 凭空消失）。现在 CLI 固定在 `bin\` 子目录，
-MCP 客户端指向 `<安装目录>\bin\envbox.exe mcp`。
+CLI 和 skill 的位置见 EnvBox 设置。
 
 ## 本地开发注意
 

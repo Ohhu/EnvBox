@@ -91,7 +91,7 @@ public enum EnvBoxError: Error, LocalizedError, Sendable, Equatable {
         case .activationFailed(let message):
             return "配置应用失败：\(message)"
         case .activeEnvironmentUnavailable(let message):
-            return "当前没有可用的 Shell 激活配置：\(message)"
+            return "无法使用当前激活配置：\(message)"
         }
     }
 }

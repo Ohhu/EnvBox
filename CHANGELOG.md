@@ -4,6 +4,12 @@ All notable changes to EnvBox are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced the MCP server and reveal policy with a bundled `envbox` skill and `envbox exec --secret-stdin KEY -- PROGRAM [ARGS...]`. Only enabled public variables reach the OS, shell snapshots and child environment. On upgrade, reapply the active profile and restart clients holding the old environment.
+- Fixed CLI help for individual commands, loss of large macOS command output, and Windows update checks that hid a pending download.
+- Windows imports accept `--password-stdin`; competing vault writes now fail explicitly rather than overwrite another change.
+
 ## [1.2.0] - 2026-11-06
 
 ### Added (Windows)

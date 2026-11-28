@@ -67,7 +67,7 @@ func TestPruneStagedGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("updates dir: %v", err)
 	}
-	inside := filepath.Join(root, "1.2.3", "setup.exe")
+	inside := filepath.Join(root, "1.2.3", InstallerName("1.2.3"))
 	outside := filepath.Join(filepath.Dir(root), "other", "setup.exe")
 	sibling := filepath.Join(filepath.Dir(root), "updates-old", "setup.exe")
 	atRoot := filepath.Join(root, "setup.exe")
@@ -105,11 +105,45 @@ func TestPruneStagedGuards(t *testing.T) {
 	}
 }
 
+func testStage(t *testing.T, version string) string {
+	t.Helper()
+	dir, err := UpdatesDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir = filepath.Join(dir, version)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, InstallerName(version))
+}
+
+func TestInstallRejectsUnownedFileWithoutChangingIt(t *testing.T) {
+	withUpdateConfigDir(t)
+	outside := filepath.Join(t.TempDir(), "ordinary.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pending := Pending{To: "1.3.0", Path: outside}
+	if err := WritePending(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Service{}).Install(&pending); err == nil {
+		t.Fatal("unexpected success")
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "keep" {
+		t.Fatalf("unrelated file changed: %v", err)
+	}
+	if p, err := ReadPending(); err != nil || p != nil {
+		t.Fatalf("bad record not retired: %v", err)
+	}
+}
+
 func TestInstallRejectsTamperedInstaller(t *testing.T) {
 	t.Setenv("ENVBOX_CONFIG_DIR", t.TempDir())
 	service := &Service{Signer: "00112233445566778899AABBCCDDEEFF00112233"}
 
-	staged := filepath.Join(t.TempDir(), "setup.exe")
+	staged := testStage(t, "1.3.0")
 	if err := os.WriteFile(staged, []byte("original payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +172,7 @@ func TestInstallRejectsMissingDigest(t *testing.T) {
 	t.Setenv("ENVBOX_CONFIG_DIR", t.TempDir())
 	service := &Service{Signer: "00112233445566778899AABBCCDDEEFF00112233"}
 
-	staged := filepath.Join(t.TempDir(), "setup.exe")
+	staged := testStage(t, "1.3.0")
 	if err := os.WriteFile(staged, []byte("payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +197,7 @@ func TestInstallRejectsUnsignedStagedInstaller(t *testing.T) {
 	service := &Service{Signer: "00112233445566778899AABBCCDDEEFF00112233"}
 
 	payload := []byte("not signed")
-	staged := filepath.Join(t.TempDir(), "setup.exe")
+	staged := testStage(t, "1.3.0")
 	if err := os.WriteFile(staged, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}

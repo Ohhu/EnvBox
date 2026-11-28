@@ -10,9 +10,10 @@
 | `shared/ui/embed.go` | 共用内容 | 只做一件事：`//go:embed all:assets` |
 | `shared/design/tokens.json` | 两端共用 | 唯一设计值来源，改完跑 `Scripts/shared/gen-design-tokens.mjs` |
 | `internal/core/` | 引擎 | `model`、`cryptox`、`portable`、`apperr`、`buildinfo` |
-| `internal/windows/` | Windows | 注册表、DPAPI、PowerShell、MCP、更新 |
+| `internal/windows/` | Windows | 注册表、DPAPI、PowerShell、受限命令执行、更新 |
 | `cmd/windows/envbox/` | Windows | Wails v3 宿主，只做窗口与 HTTP 桥 |
-| `cmd/windows/envbox-cli/` | Windows | CLI 与 MCP stdio server |
+| `cmd/windows/envbox-cli/` | Windows | 本地 CLI |
+| `skills/envbox/` | 两端共用 | 随应用分发的 agent skill，通过 CLI 使用已命名的敏感项 |
 | `Sources/`、`Tests/`、`Resources/`、`Package.swift` | macOS | SwiftPM 的默认根，保持原样 |
 | `build/windows/`、`installer/windows/` | Windows | 资源模板与 Inno Setup |
 | `Scripts/macos/`、`Scripts/windows/`、`Scripts/shared/` | 按名字 | 平台脚本与两端共用脚本 |

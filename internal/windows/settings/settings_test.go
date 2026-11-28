@@ -3,7 +3,10 @@
 package settings
 
 import (
+	"errors"
+	"github.com/Ohhu/EnvBox/internal/windows/fsx"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -53,6 +56,60 @@ func TestMutateSerialisesUpdates(t *testing.T) {
 	}
 	if got := Load().Update.SkippedVersion; got != "2.0.0" {
 		t.Fatalf("mutate did not persist: %q", got)
+	}
+}
+
+func TestCompetingSettingsWriter(t *testing.T) {
+	if os.Getenv("ENVBOX_TEST_SETTINGS_WRITER") != "1" {
+		return
+	}
+	err := Mutate(func(_ *Settings) error { t.Fatal("entered a locked transaction"); return nil })
+	if !errors.Is(err, fsx.ErrBusy) {
+		t.Fatalf("expected conflict: %v", err)
+	}
+}
+
+func TestConcurrentProcessCannotOverwritePreferences(t *testing.T) {
+	withConfigDir(t)
+	err := Mutate(func(s *Settings) error {
+		child := exec.Command(os.Args[0], "-test.run=^TestCompetingSettingsWriter$")
+		child.Env = append(os.Environ(), "ENVBOX_TEST_SETTINGS_WRITER=1")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Run(); err != nil {
+			return err
+		}
+		s.Update.Check = CheckOff
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Load().Update.Check; got != CheckOff {
+		t.Fatalf("lost change: %s", got)
+	}
+}
+
+func TestCorruptSettingsAreNotOverwritten(t *testing.T) {
+	withConfigDir(t)
+	path, err := Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"broken", "null"} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Mutate(func(_ *Settings) error { t.Fatal("edited corrupt settings"); return nil }); err == nil {
+			t.Fatal("expected failure")
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || string(b) != bad {
+			t.Fatal("original contents lost", err)
+		}
 	}
 }
 

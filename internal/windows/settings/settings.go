@@ -36,6 +36,7 @@ type Update struct {
 	Check          UpdateCheck `json:"check"`
 	SkippedVersion string      `json:"skippedVersion,omitempty"`
 	ETag           string      `json:"etag,omitempty"`
+	ETagForVersion string      `json:"etagForVersion,omitempty"`
 	LastCheckAt    string      `json:"lastCheckAt,omitempty"`
 	LastResult     string      `json:"lastResult,omitempty"`
 }
@@ -59,35 +60,52 @@ func Path() (string, error) {
 	return filepath.Join(dir, FileName), nil
 }
 
-// Mutate applies fn to the current settings under a process-wide lock, so the
-// background update check and the settings page cannot overwrite each other with
-// stale snapshots.
+// Mutate serializes read-modify-write across both GUI and CLI processes.
 func Mutate(fn func(*Settings) error) error {
 	fileMu.Lock()
 	defer fileMu.Unlock()
-	current := Load()
-	if err := fn(&current); err != nil {
+	path, err := Path()
+	if err != nil {
 		return err
 	}
-	return current.Save()
+	return fsx.WithExclusiveLock(path, func() error {
+		current, err := read(path)
+		if err != nil {
+			return err
+		}
+		if err := fn(&current); err != nil {
+			return err
+		}
+		return current.write(path)
+	})
 }
 
-// Load reads the settings, falling back to defaults for anything missing.
-func Load() Settings {
-	filePath, err := Path()
+// Load keeps the GUI's best-effort read behavior. Commands and mutations use Read.
+func Load() Settings { current, _ := Read(); return current }
+
+func Read() (Settings, error) {
+	path, err := Path()
 	if err != nil {
-		return Default()
+		return Default(), err
 	}
-	raw, err := os.ReadFile(filePath)
+	return read(path)
+}
+
+func read(path string) (Settings, error) {
+	raw, err := fsx.ReadFileLimited(path, 1<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return Default(), nil
+	}
 	if err != nil {
-		return Default()
+		return Default(), err
 	}
-	loaded := Default()
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return Default()
+	defaults := Default()
+	loaded := &defaults
+	if err := json.Unmarshal(raw, &loaded); err != nil || loaded == nil {
+		return Default(), errors.New("settings: 更新设置文件损坏，未覆盖原文件")
 	}
 	loaded.normalize()
-	return loaded
+	return *loaded, nil
 }
 
 // NormalizeCheck maps an arbitrary string to a supported frequency, defaulting to
@@ -113,13 +131,14 @@ func (s *Settings) normalize() {
 
 // Save writes the settings atomically.
 func (s Settings) Save() error {
-	if _, err := winsys.EnsureConfigDir(); err != nil {
-		return err
-	}
 	filePath, err := Path()
 	if err != nil {
 		return err
 	}
+	return fsx.WithExclusiveLock(filePath, func() error { return s.write(filePath) })
+}
+
+func (s Settings) write(filePath string) error {
 	s.normalize()
 	encoded, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {

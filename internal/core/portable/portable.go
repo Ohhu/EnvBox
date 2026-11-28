@@ -105,6 +105,15 @@ func ExportToFile(dir string, profiles []model.EnvProfile, passphrase string, it
 	return target, nil
 }
 
+// ImportFile enforces the archive size limit while reading, not after allocation.
+func ImportFile(path, passphrase string) (*model.PortableConfiguration, error) {
+	data, err := fsx.ReadFileLimited(path, model.MaxVaultFileBytes)
+	if err != nil {
+		return nil, fmt.Errorf("portable: 读取导入文件失败：%w", err)
+	}
+	return Import(data, passphrase)
+}
+
 // Import decrypts and validates a .envbox document.
 func Import(data []byte, passphrase string) (*model.PortableConfiguration, error) {
 	if len(data) > model.MaxVaultFileBytes {

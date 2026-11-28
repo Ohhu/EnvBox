@@ -5,7 +5,6 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var scheme
-    @State private var mcpClient: MCPClient = .generic
 
     var body: some View {
         ZStack {
@@ -15,8 +14,7 @@ struct SettingsView: View {
                     header
                     generalSection
                         .disabled(!model.isVaultUnlocked)
-                    mcpSection
-                        .disabled(!model.isVaultUnlocked)
+                    cliSection
                     shellSection
                     securitySection
                     aboutSection
@@ -114,62 +112,13 @@ struct SettingsView: View {
         }
     }
 
-    private var mcpSection: some View {
-        SettingsCard(title: "MCP", icon: "point.3.connected.trianglepath.dotted") {
-            VStack(alignment: .leading, spacing: 12) {
-                SettingsToggleRow(
-                    icon: "powerplug.fill",
-                    tint: EnvBoxTheme.indigo,
-                    title: "启用 MCP",
-                    description: "允许 agent 读取当前配置。",
-                    isOn: Binding(
-                        get: { model.mcpEnabled },
-                        set: { model.setMCPEnabled($0) }
-                    )
-                )
-
-                if model.mcpEnabled {
-                    SettingsRowDivider()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Picker("客户端", selection: $mcpClient) {
-                            ForEach(MCPClient.allCases) { client in
-                                Text(client.displayName).tag(client)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-
-                        Text(model.mcpSnippet(for: mcpClient))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color.primary.opacity(0.86))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(11)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        HStack(spacing: 8) {
-                            Button(mcpClient.snippetLabel) { model.copyMCPSnippet(for: mcpClient) }
-                                .buttonStyle(EnvBoxPrimaryButtonStyle())
-                            Button("复制提示词") { model.copyMCPPrompt(for: mcpClient) }
-                                .buttonStyle(EnvBoxSecondaryButtonStyle())
-                            Spacer()
-                        }
-
-                        SettingsRowDivider()
-
-                        SettingsToggleRow(
-                            icon: "eye.fill",
-                            tint: EnvBoxTheme.amber,
-                            title: "允许 env_reveal 返回明文",
-                            description: "明文会写入会话记录。",
-                            isOn: Binding(
-                                get: { model.mcpAllowReveal },
-                                set: { model.setMCPAllowReveal($0) }
-                            )
-                        )
-                    }
-                }
+    private var cliSection: some View {
+        SettingsCard(title: "CLI 与 Skill", icon: "terminal") {
+            VStack(alignment: .leading, spacing: 8) {
+                pathRow(label: "命令行", path: model.cliPath)
+                pathRow(label: "Skill", path: model.skillPath)
             }
+            .textSelection(.enabled)
             .padding(14)
         }
     }

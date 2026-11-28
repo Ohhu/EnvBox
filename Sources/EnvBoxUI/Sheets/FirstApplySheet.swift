@@ -39,7 +39,7 @@ struct FirstApplySheet: View {
                 explanationRow(
                     icon: "terminal.fill",
                     title: "写入当前用户环境",
-                    text: "EnvBox 会写入 \(profile?.enabledVariables.count ?? 0) 个变量；如已启用 Shell 集成，同时更新 ~/.envbox/active.zsh。"
+                    text: "EnvBox 会写入 \(profile?.publicVariables.count ?? 0) 个普通变量，敏感项只保存在配置库；如已启用 Shell 集成，同时更新 ~/.envbox/active.zsh。"
                 )
                 explanationRow(
                     icon: "arrow.uturn.backward.circle",

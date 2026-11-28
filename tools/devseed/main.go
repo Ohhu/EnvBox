@@ -1,6 +1,6 @@
 //go:build windows
 
-// Command devseed writes a demo vault so the CLI, MCP server and (later) the GUI
+// Command devseed writes a demo vault so the CLI and GUI
 // can be exercised without clicking through the UI. Development builds only:
 // it refuses to run when the binary was built for production.
 //
@@ -65,12 +65,12 @@ func main() {
 	payload.ActiveProfileID = &active
 	fingerprint := work.Fingerprint()
 	payload.AppliedFingerprint = &fingerprint
-	payload.AppliedKeys = []string{"DEMO_TOKEN", "DEMO_REGION"}
+	payload.AppliedKeys = []string{"DEMO_REGION"}
 
 	if err := store.Save(payload); err != nil {
 		fmt.Fprintf(os.Stderr, "devseed：写入配置库失败：%v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("已写入演示配置库：%s\n", store.Path)
-	fmt.Printf("  配置 2 个，激活：%s，已应用变量 2 个\n", work.Name)
+	fmt.Printf("  配置 2 个，激活：%s，已写入 1 个普通变量\n", work.Name)
 }

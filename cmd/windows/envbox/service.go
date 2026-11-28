@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	"github.com/Ohhu/EnvBox/internal/core/model"
 	"github.com/Ohhu/EnvBox/internal/core/portable"
 	"github.com/Ohhu/EnvBox/internal/windows/apply"
-	"github.com/Ohhu/EnvBox/internal/windows/mcp"
 	"github.com/Ohhu/EnvBox/internal/windows/settings"
 	"github.com/Ohhu/EnvBox/internal/windows/shell"
 	"github.com/Ohhu/EnvBox/internal/windows/update"
@@ -148,9 +148,8 @@ type StateView struct {
 	Update      UpdateView       `json:"update"`
 	Shell       shell.Status     `json:"shell"`
 	Autostart   AutostartView    `json:"autostart"`
-	MCP         mcp.Policy       `json:"mcp"`
-	MCPCommand  string           `json:"mcpCommand"`
-	MCPClients  []mcp.Client     `json:"mcpClients"`
+	CLIPath     string           `json:"cliPath"`
+	SkillPath   string           `json:"skillPath"`
 	Warning     string           `json:"warning,omitempty"`
 }
 
@@ -197,9 +196,11 @@ func (a *App) stateLocked() (*StateView, error) {
 		Settings:    settingsView(settings.Load()),
 		Update:      updateView(buildinfo.Version),
 		Shell:       a.shell.Status(),
-		MCP:         mcp.LoadPolicy(),
-		MCPCommand:  mcpCommand(),
-		MCPClients:  mcp.Clients(mcpHelperPath()),
+		CLIPath:     installedPath("bin", "envbox.exe"),
+		SkillPath:   installedPath("skills", "envbox", "SKILL.md"),
+	}
+	if retired, _ := retiredKeys(payload); len(retired) > 0 {
+		state.Warning = "上次发布的变量尚未完全撤回，请重新应用或停用配置。"
 	}
 	if envErr != nil {
 		state.Warning = "无法读取用户环境变量：" + apperr.User(envErr)
@@ -223,10 +224,73 @@ func (a *App) stateLocked() (*StateView, error) {
 	return state, nil
 }
 
+// retiredKeys never includes a key merely because a profile happens to name it:
+// only keys recorded as published by EnvBox can be removed from HKCU.
+func retiredKeys(payload *model.VaultPayload) (retired, keep []string) {
+	active := payload.ActiveProfile()
+	if active == nil {
+		return nil, payload.AppliedKeys
+	}
+	public := make(map[string]bool)
+	for _, v := range active.PublicVariables() {
+		public[strings.ToUpper(v.TrimmedKey())] = true
+	}
+	for _, name := range payload.AppliedKeys {
+		if public[strings.ToUpper(name)] {
+			keep = append(keep, name)
+		} else {
+			retired = append(retired, name)
+		}
+	}
+	return retired, keep
+}
+
+func (a *App) cleanLegacyEnvironment() error {
+	a.vaultMu.Lock()
+	defer a.vaultMu.Unlock()
+	// Old helpers default to denied when this opt-in policy is absent.
+	if err := os.Remove(filepath.Join(filepath.Dir(a.store.Path), "mcp.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("无法撤销旧 MCP 策略：%w", err)
+	}
+	return a.store.WithWriteLock(a.withdrawRetiredKeys)
+}
+
+// Re-read ownership under the same lock as CLI apply before changing the registry or snapshot.
+func (a *App) withdrawRetiredKeys(store *vault.Store) error {
+	payload, err := store.Load()
+	if err != nil {
+		return err
+	}
+	if payload.ActiveProfile() == nil {
+		return a.shell.RemoveActivation()
+	}
+	retired, keep := retiredKeys(payload)
+	if len(retired) == 0 {
+		return nil
+	}
+	if err := a.shell.RemoveActivation(); err != nil {
+		return err
+	}
+	if _, err := a.env.Remove(retired); err != nil {
+		return err
+	}
+	if broadcast := winsys.Broadcaster(); broadcast != nil {
+		if err := broadcast(); err != nil {
+			return err
+		}
+	}
+	payload.AppliedKeys = keep
+	payload.AppliedFingerprint = nil
+	return store.Save(payload)
+}
+
 // StartupMaintenance runs once at launch: it retires a finished update record
 // and deletes staged installers. Keeping it out of State() means reads stay free
 // of side effects and the error is reported instead of swallowed.
 func (a *App) StartupMaintenance() error {
+	if err := a.cleanLegacyEnvironment(); err != nil {
+		return err
+	}
 	pending, err := update.ReadPending()
 	if err != nil {
 		return err
@@ -294,8 +358,6 @@ func (a *App) Dispatch(action string, rawPayload string) (*Payload, error) {
 		return a.setAutostart(rawPayload)
 	case "shell-install", "shell-uninstall":
 		return a.shellAction(action)
-	case "set-mcp":
-		return a.setMCP(rawPayload)
 	case "update-check":
 		return a.updateCheck(ctx)
 	case "update-download":
@@ -477,6 +539,12 @@ func (a *App) saveProfile(raw string) (*Payload, error) {
 	if err := a.store.Save(payload); err != nil {
 		return a.fail(err)
 	}
+	if retired, _ := retiredKeys(payload); len(retired) > 0 {
+		if err := a.store.WithWriteLock(a.withdrawRetiredKeys); err != nil {
+			return a.fail(fmt.Errorf("配置已保存，但旧环境未清理，请重新应用：%w", err))
+		}
+		return a.respondLocked("配置已保存，已撤回旧环境项；重新应用可生成普通变量的 Shell 快照")
+	}
 	return a.respondLocked("配置已保存")
 }
 
@@ -489,36 +557,39 @@ func (a *App) deleteProfile(raw string) (*Payload, error) {
 	if err := decode(raw, &request); err != nil {
 		return a.fail(err)
 	}
-	payload, err := a.store.Load()
+	err := a.store.WithWriteLock(func(store *vault.Store) error {
+		payload, err := store.Load()
+		if err != nil {
+			return err
+		}
+		// Deleting the active profile must clean the machine too: leaving the keys
+		// behind would keep variables no profile owns, and the UI would still count
+		// them as written by EnvBox.
+		if payload.ActiveProfileID != nil && *payload.ActiveProfileID == request.ID {
+			service := &apply.Service{Store: store, Env: a.env, Broadcast: winsys.Broadcaster(), Shell: a.shell}
+			if _, err := service.Deactivate(); err != nil {
+				return err
+			}
+			if payload, err = store.Load(); err != nil {
+				return err
+			}
+		}
+		kept := make([]model.EnvProfile, 0, len(payload.Profiles))
+		for _, profile := range payload.Profiles {
+			if profile.ID != request.ID {
+				kept = append(kept, profile)
+			}
+		}
+		if len(kept) == len(payload.Profiles) {
+			return errors.New("找不到要删除的配置")
+		}
+		payload.Profiles = kept
+		if payload.ActiveProfileID != nil && *payload.ActiveProfileID == request.ID {
+			payload.ActiveProfileID = nil
+		}
+		return store.Save(payload)
+	})
 	if err != nil {
-		return a.fail(err)
-	}
-	// Deleting the active profile must clean the machine too: leaving the keys
-	// behind would keep variables no profile owns, and the UI would still count
-	// them as written by EnvBox.
-	if payload.ActiveProfileID != nil && *payload.ActiveProfileID == request.ID {
-		service := &apply.Service{Store: a.store, Env: a.env, Broadcast: winsys.Broadcaster(), Shell: a.shell}
-		if _, err := service.Deactivate(); err != nil {
-			return a.fail(err)
-		}
-		if payload, err = a.store.Load(); err != nil {
-			return a.fail(err)
-		}
-	}
-	kept := make([]model.EnvProfile, 0, len(payload.Profiles))
-	for _, profile := range payload.Profiles {
-		if profile.ID != request.ID {
-			kept = append(kept, profile)
-		}
-	}
-	if len(kept) == len(payload.Profiles) {
-		return &Payload{OK: false, Message: "找不到要删除的配置"}, nil
-	}
-	payload.Profiles = kept
-	if payload.ActiveProfileID != nil && *payload.ActiveProfileID == request.ID {
-		payload.ActiveProfileID = nil
-	}
-	if err := a.store.Save(payload); err != nil {
 		return a.fail(err)
 	}
 	return a.respondLocked("配置已删除")
@@ -577,28 +648,25 @@ func (a *App) shellAction(action string) (*Payload, error) {
 	// Writes active.ps1, which applyProfile also writes; both must hold the lock.
 	a.vaultMu.Lock()
 	defer a.vaultMu.Unlock()
-	if action == "shell-install" {
-		if err := a.shell.Install(); err != nil {
-			return a.fail(err)
+	message := "已移除 PowerShell 集成"
+	err := a.store.WithWriteLock(func(store *vault.Store) error {
+		if action != "shell-install" {
+			return errors.Join(a.shell.Uninstall(), a.shell.RemoveActivation())
 		}
-		payload, err := a.store.Load()
+		payload, err := store.Load()
 		if err != nil {
-			return a.fail(err)
+			return err
 		}
-		if active := payload.ActiveProfile(); active != nil {
-			if err := a.shell.WriteActivation(*active); err != nil {
-				return &Payload{OK: false, Message: userMessage(err)}, nil
-			}
+		if err := a.shell.SyncActivation(payload.ActiveProfile()); err != nil {
+			return err
 		}
-		return a.respondLocked("已安装 PowerShell 集成")
-	}
-	if err := a.shell.Uninstall(); err != nil {
+		message = "已安装 PowerShell 集成"
+		return a.shell.Install()
+	})
+	if err != nil {
 		return a.fail(err)
 	}
-	if err := a.shell.RemoveActivation(); err != nil {
-		return a.fail(err)
-	}
-	return a.respondLocked("已移除 PowerShell 集成")
+	return a.respondLocked(message)
 }
 
 // secretClipboardTTL matches the macOS app: a secret stays on the clipboard
@@ -630,17 +698,29 @@ func (a *App) copyText(raw string) (*Payload, error) {
 	return &Payload{OK: true, Message: "已复制，45 秒后自动清除"}, nil
 }
 
-// revealVariable answers with one plaintext value. The list view stays masked so
-// /api/state never hands out secrets nobody asked for.
+// Only an explicit local UI action gets one unmasked value.
 func (a *App) revealVariable(raw string) (*Payload, error) {
 	var request struct {
-		ID string `json:"id"`
+		ID        string `json:"id"`
+		SystemKey string `json:"systemKey"`
 	}
 	if err := decode(raw, &request); err != nil {
 		return a.fail(err)
 	}
-	if request.ID == "" {
-		return &Payload{OK: false, Message: "缺少变量 ID"}, nil
+	if request.SystemKey != "" && request.ID == "" {
+		entries, err := a.env.List()
+		if err != nil {
+			return a.fail(err)
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name, request.SystemKey) {
+				return &Payload{OK: true, Value: entry.Expanded}, nil
+			}
+		}
+		return &Payload{OK: false, Message: "系统变量不存在"}, nil
+	}
+	if request.ID == "" || request.SystemKey != "" {
+		return &Payload{OK: false, Message: "请选择一条变量"}, nil
 	}
 	a.vaultMu.Lock()
 	defer a.vaultMu.Unlock()
@@ -656,20 +736,6 @@ func (a *App) revealVariable(raw string) (*Payload, error) {
 		}
 	}
 	return &Payload{OK: false, Message: "变量不存在或已被删除"}, nil
-}
-
-func (a *App) setMCP(raw string) (*Payload, error) {
-	var request struct {
-		Enabled     bool `json:"enabled"`
-		AllowReveal bool `json:"allowReveal"`
-	}
-	if err := decode(raw, &request); err != nil {
-		return a.fail(err)
-	}
-	if err := mcp.SavePolicy(mcp.Policy{Enabled: request.Enabled, AllowReveal: request.AllowReveal}); err != nil {
-		return a.fail(err)
-	}
-	return a.respond("MCP 设置已更新")
 }
 
 func (a *App) updateCheck(ctx context.Context) (*Payload, error) {
@@ -806,11 +872,16 @@ func systemVariables(entries []winsys.EnvEntry, payload *model.VaultPayload) []S
 		upper := strings.ToUpper(entry.Name)
 		_, isApplied := applied[upper]
 		_, isMarked := marked[upper]
+		sensitive := isSensitive(entry.Name) || isMarked
+		value := entry.Expanded
+		if sensitive {
+			value = maskedValue
+		}
 		out = append(out, SystemVariable{
 			Key:       entry.Name,
-			Value:     entry.Expanded,
+			Value:     value,
 			Kind:      kindOf(entry.Type),
-			Sensitive: isSensitive(entry.Name) || isMarked,
+			Sensitive: sensitive,
 			Applied:   isApplied,
 		})
 	}
@@ -889,18 +960,14 @@ func updateView(current string) UpdateView {
 	return view
 }
 
-// mcpHelperPath is the binary MCP clients spawn; the "mcp" argument turns it
-// into the stdio server.
-func mcpHelperPath() string {
+// Resolve from the running GUI so custom installation directories work too.
+func installedPath(parts ...string) string {
 	exe, err := winsys.ExecutablePath()
 	if err != nil {
-		return "envbox.exe"
+		return ""
 	}
-	return filepath.Join(filepath.Dir(exe), "bin", "envbox.exe")
+	return filepath.Join(append([]string{filepath.Dir(exe)}, parts...)...)
 }
-
-// mcpCommand is the command line MCP clients should spawn.
-func mcpCommand() string { return mcpHelperPath() + " mcp" }
 
 func decode(raw string, target any) error {
 	if strings.TrimSpace(raw) == "" {

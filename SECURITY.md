@@ -58,10 +58,17 @@ which matches the threat model stated above.
   decrypted aggregate value payload is capped at 8 MB.
 - On macOS, imports always create new profiles and regenerate internal IDs. Windows `envbox import` keeps the archive IDs and rejects name or ID collisions before writing anything; they cannot overwrite an existing profile.
 
+### CLI secret input
+
+- Only enabled **non-secret** entries are published to the user environment, shell snapshots or the CLI child environment. The CLI removes known secret keys from the inherited environment, including disabled entries and keys marked secret in other profiles, before overlaying the active public entries.
+- `envbox exec --secret-stdin KEY -- PROGRAM [ARGS...]` reads one enabled secret from the active encrypted vault and sends its UTF-8 bytes to the chosen program's stdin without appending a newline. No plaintext file, environment entry, argument substitution or MCP reveal step is involved. Secret metadata has no length or value fingerprint.
+- The recipient is trusted code; it can print, persist or forward its input. CLI output is not a redaction boundary. Unrelated secrets supplied by the user or the OS are not a sandboxed resource. Same-user processes with access to the vault/key and programs holding old environment blocks are outside this isolation guarantee.
+- On upgrade, open EnvBox and reapply or deactivate the active profile. Only keys previously published by EnvBox are withdrawn; this cannot revoke existing process environments, logs or copies returned by an earlier MCP server. Remove the old MCP registration, restart affected clients and rotate previously disclosed credentials.
+
 ### Shell and launchd
 
-- Applied values are written through `/bin/sh` using POSIX single-quote escaping after strict key validation
-  (`[A-Za-z_][A-Za-z0-9_]*`). Values cannot inject shell syntax or command substitution.
+- macOS activation passes public values directly to `launchctl` with validated key names. The optional Zsh
+  snapshot uses POSIX single-quote escaping; neither path evaluates values as commands.
 - Environment variable names and values are validated for length, NUL bytes and duplicates.
 - `launchctl` is invoked with fixed, absolute paths.
 - Reading the environment starts the user's login shell (Zsh or Bash), which executes their own startup

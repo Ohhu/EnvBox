@@ -55,7 +55,7 @@
 从 [Releases](https://github.com/Ohhu/EnvBox/releases) 下载最新 `EnvBox-x.y.z-macOS-arm64.dmg`，拖入 Applications 即可。
 
 如果首次启动被系统拦截，请在 Finder 中右键 App 并选择“打开”。
-Windows 版是独立的 Go + Wails 实现，分发形态为安装器：下载 `EnvBox-<version>-Windows-amd64-Setup.exe`，装到 `%LOCALAPPDATA%\Programs\EnvBox`（无需管理员）。命令行与 MCP 位于 `%LOCALAPPDATA%\Programs\EnvBox\bin\envbox.exe`；自更新走 GitHub Releases：默认每天检查一次，可在设置里完全关闭。构建与发布见 [docs/WINDOWS-BUILD-RELEASE.md](docs/WINDOWS-BUILD-RELEASE.md)。
+Windows 版是独立的 Go + Wails 实现，分发形态为安装器：下载 `EnvBox-<version>-Windows-amd64-Setup.exe`，装到 `%LOCALAPPDATA%\Programs\EnvBox`（无需管理员）。命令行工具位于 `%LOCALAPPDATA%\Programs\EnvBox\bin\envbox.exe`；自更新走 GitHub Releases：默认每天检查一次，可在设置里完全关闭。构建与发布见 [docs/WINDOWS-BUILD-RELEASE.md](docs/WINDOWS-BUILD-RELEASE.md)。
 
 ## 使用
 
@@ -73,7 +73,7 @@ Windows 版是独立的 Go + Wails 实现，分发形态为安装器：下载 `E
 
 点击“应用到此 Mac”后，EnvBox 会：
 
-1. 把启用的变量写入当前用户的系统环境；
+1. 只把启用的**非敏感**变量写入当前用户的系统环境；
 2. 清理上一个配置写入、但新配置不再包含的变量；
 3. 如果已启用 Shell 集成，生成 `~/.envbox/active.zsh`（权限 `0600`），供登录 Shell 加载。
 
@@ -89,31 +89,37 @@ fi
 
 移除集成会删除该 `.zshrc` 片段和明文 `~/.envbox/active.zsh`，但不会清除已应用的系统环境变量；重新启用集成时会根据当前配置重建激活脚本。修改 `.zshrc` 前会备份到 `~/.envbox/backups/`（最多保留 5 份），若受管理标记不完整则拒绝写入。
 
-### MCP
+### 使用 CLI
 
-设置 → MCP 打开开关后，客户端可用 `EnvBox.app/Contents/Helpers/envbox` 作为 MCP 服务器（stdio）：
+Windows 可用 `envbox help` 查看命令，或用 `envbox update install --help` 查看某个操作；查看帮助不会启动安装。`envbox update settings` 不带参数时只读。帮助和结果写入 stdout，错误写入 stderr；用法错误返回 2，运行失败返回 1，`exec` 透传子程序退出码。
 
-| 工具 | 作用 |
-| --- | --- |
-| `env_describe` | 变量名、长度、指纹、代际 |
-| `env_exec` | 在最新配置环境中执行命令，变量在子进程内展开 |
-| `env_reveal` | 返回明文；默认关闭 |
+标为敏感的变量仍在加密配置库中，不发布到注册表、launchd 或 Shell 激活文件。程序每次从库中读取当前激活配置，不依赖 Shell 集成。设置页列出 CLI 和 [EnvBox skill](skills/envbox/SKILL.md) 的路径；将 `envbox` 技能目录导入所用客户端的 skills 目录即可。无需配置 MCP 服务器。
 
-设置页切换客户端后可分别复制 JSON 或提示词。命令行等价物：
+例如，让支持 `--password-stdin` 的客户端直接使用密码：
 
-```bash
-envbox mcp
-envbox describe BAIDU_COOKIES
-envbox exec -- curl -H "Cookie: $BAIDU_COOKIES" https://example.com
-envbox reveal-policy --allow
+```sh
+envbox describe REGISTRY_PASSWORD
+envbox exec --secret-stdin REGISTRY_PASSWORD -- docker login registry.example.test --username demo --password-stdin
 ```
+
+`envbox` 指设置中显示的可执行文件；不在 PATH 时使用完整路径。一次只能指定一个已启用的敏感项，原始 UTF-8 值不加换行，不放进参数或子进程环境。不带 `--secret-stdin` 时，命令照常使用标准输入。Windows 的 `--login` 会重读注册表；macOS 的 `exec` 不再启动登录 Shell。只把值交给可信的程序和目的地；下游可能自行打印或保存它（如 Docker 的凭据存储）。macOS 首次使用 helper 时，系统可能询问钥匙串访问权限。
+
+**从 MCP 版升级：** 客户端中移除旧的 EnvBox MCP 注册并重启客户端，换用上述 skill。升级后打开 EnvBox，重新应用当前配置或停用它，以替换旧快照并清理软件曾写入的变量。已经运行的终端或 IDE 仍可能保有旧值，需要完全退出再启动；之前进过日志或会话的凭据建议轮换。EnvBox 不删除其他来源设置的同名变量。
 
 ### 导入与导出
 
 - 导出时可选择单个配置或全部配置，必须设置至少 8 个字符的密码。
 - 文件只包含密文；密码不会保存，丢失后无法恢复。
-- 导入只新增配置，不覆盖现有配置；同名配置自动重命名（macOS 导入会重命名；Windows 的 `envbox import` 会先按配置名与 ID 预检，冲突时提示具体是哪一条）。
-- 导入文件有大小、配置数量和变量数量上限，防止畸形文件耗尽资源。
+- 导入只新增配置，不覆盖现有配置。macOS 自动重命名同名配置。Windows CLI 遇到同名或同 ID 会停止导入：仅名称冲突可以改名；要保留两个同 ID 的配置，需在导出端新建不同名称的配置，复制变量后重新导出。
+- 导入文件有大小、配置数量和变量数量上限。
+
+Windows CLI 导入示例（PowerShell 7.1+，输入密码时不显示明文）：
+
+```powershell
+Read-Host -Prompt "导入密码" -MaskInput | envbox import .\team.envbox --password-stdin
+```
+
+`--password-stdin` 按 UTF-8 读到 EOF，只去掉末尾一个 LF 或 CRLF；空格、制表符和其余换行原样保留。密码本身以 CR 或 LF 结尾时，在密码后再加一个 CRLF。兼容选项 `--password <密码>` 按原样使用参数，不能与 `--password-stdin` 混用；明文参数可能出现在命令历史或进程列表中。
 
 ## 安全模型
 
@@ -122,7 +128,7 @@ envbox reveal-policy --allow
 | 本地配置库 | AES-256-GCM；随机 256 位密钥，macOS 存登录 Keychain、Windows 由 DPAPI 保护（见 [SECURITY.md](SECURITY.md)）；macOS 权限 `0600`，Windows 由配置目录 ACL 保护 |
 | 导出文件 | PBKDF2-HMAC-SHA256（600,000 次）+ AES-256-GCM；独立密码 |
 | 敏感值展示 | 默认遮盖，可逐项显示；macOS 复制后标记 `org.nspasteboard.ConcealedType` 并可 45 秒自动清空剪贴板（Windows 尚未实现） |
-| Shell 激活文件 | 内容为明文（Shell 必须能读取）；macOS 权限 `0600`，Windows 由配置目录 ACL 保护 |
+| Shell 激活文件 | 仅含普通变量，内容为明文（Shell 必须能读取）；macOS 权限 `0600`，Windows 由配置目录 ACL 保护 |
 | 网络 | macOS 构建不含任何网络代码或第三方 SDK；Windows 构建默认每天检查一次更新（只访问 GitHub Releases），可完全关闭 |
 
 完整威胁模型与已知边界见 [SECURITY.md](SECURITY.md)。
@@ -176,9 +182,9 @@ shared/                   两端共用，任何一方都不拥有
   ui/embed.go             把同一批文件嵌进 Windows 可执行文件
   design/tokens.json      颜色、圆角、间距、字号、动效的唯一来源
 internal/core/            引擎：model、cryptox、portable、apperr、buildinfo
-internal/windows/         Windows 实现：注册表、配置库、PowerShell、MCP、更新
+internal/windows/         Windows 实现：注册表、配置库、PowerShell、CLI 环境、更新
 cmd/windows/envbox/       GUI 宿主（Wails v3，/api/state 与 /api/dispatch）
-cmd/windows/envbox-cli/   CLI 与 MCP stdio server
+cmd/windows/envbox-cli/   本地 CLI；配套 skill 位于 skills/envbox/
 Sources/EnvBox*/          macOS 宿主（SwiftUI，含 WebUI 容器）
 Resources/                图标、Info.plist、权限声明
 build/windows/            图标、清单、版本资源模板

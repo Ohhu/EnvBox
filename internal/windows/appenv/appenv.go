@@ -1,346 +1,225 @@
 //go:build windows
 
-// Package appenv exposes the active profile as an executable environment.
-//
-// On macOS the equivalent service reads ~/.envbox/active.zsh produced by the app.
-// Windows has no login shell: the applied environment is the registry, and the
-// vault is the source of truth for what should be there. This package answers
-// "what does the active profile look like right now" for both the CLI and MCP.
+// Package appenv prepares a direct child process from one active vault snapshot.
 package appenv
 
 import (
-	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
-	"os/exec"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/Ohhu/EnvBox/internal/core/model"
 	"github.com/Ohhu/EnvBox/internal/windows/vault"
 	"github.com/Ohhu/EnvBox/internal/windows/winsys"
 )
 
-// DefaultMaxOutputBytes caps captured stdout/stderr per stream.
-const DefaultMaxOutputBytes = 256 * 1024
-
-// DefaultTimeout bounds a single exec call.
-const DefaultTimeout = 60 * time.Second
-
-// VarDescription is the secret-free view of one variable.
+// Secret rows contain only name and isSecret; even an empty public value has a length.
 type VarDescription struct {
 	Name        string `json:"name"`
-	Length      int    `json:"length"`
-	Fingerprint string `json:"fingerprint"`
+	IsSecret    bool   `json:"isSecret"`
+	Length      *int   `json:"length,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Description is what env_describe returns.
 type Description struct {
 	Available  bool             `json:"available"`
 	Generation string           `json:"generation"`
 	Profile    string           `json:"profile,omitempty"`
 	Count      int              `json:"count"`
 	Vars       []VarDescription `json:"vars"`
-	Missing    []string         `json:"missing,omitempty"`
+	Missing    []string         `json:"missing"`
 }
 
-// Result is the outcome of one command.
-type Result struct {
-	ExitCode  int
-	Stdout    []byte
-	Stderr    []byte
-	Truncated bool
-	TimedOut  bool
-}
-
-// Provider reads the vault and runs commands inside the active profile.
 type Provider struct {
-	Store          *vault.Store
-	MaxOutputBytes int
+	load        func() (*model.VaultPayload, error)
+	inherited   func() []string
+	registry    func() ([]winsys.EnvEntry, error)
+	machinePath func() (*winsys.EnvEntry, error)
 }
 
-// NewProvider wires the default vault store.
 func NewProvider() (*Provider, error) {
 	store, err := vault.NewStore()
 	if err != nil {
 		return nil, err
 	}
-	return &Provider{Store: store, MaxOutputBytes: DefaultMaxOutputBytes}, nil
+	return &Provider{load: store.Load, inherited: os.Environ, registry: winsys.NewConfigurableEnvStore().ListRaw, machinePath: winsys.MachinePath}, nil
 }
 
-// Payload loads the vault payload.
-func (p *Provider) Payload() (*model.VaultPayload, error) {
-	if p.Store == nil {
-		return nil, errors.New("appenv: 未配置配置库")
-	}
-	return p.Store.Load()
-}
-
-// Active returns the active profile together with a generation marker.
-// The generation is derived from the applied fingerprint so callers can tell
-// whether the environment changed between two calls.
-func (p *Provider) Active() (*model.EnvProfile, string, error) {
-	payload, err := p.Payload()
+func (p *Provider) Describe(keys []string) (*Description, error) {
+	payload, err := p.load()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	profile := payload.ActiveProfile()
-	generation := ""
-	if payload.AppliedFingerprint != nil && len(*payload.AppliedFingerprint) >= 12 {
-		generation = (*payload.AppliedFingerprint)[:12]
-	} else if profile != nil {
-		generation = profile.Fingerprint()[:12]
-	}
-	return profile, generation, nil
-}
-
-// Describe reports names, lengths and fingerprints. Values never leave this package.
-func (p *Provider) Describe(keys []string) (*Description, error) {
-	profile, generation, err := p.Active()
-	if err != nil {
-		return nil, err
-	}
+	d := &Description{Vars: []VarDescription{}, Missing: []string{}}
 	if profile == nil {
-		return &Description{Available: false, Generation: generation}, nil
+		d.Missing = append(d.Missing, keys...)
+		return d, nil
 	}
-
-	vars := profile.EnabledVariables()
-	byName := make(map[string]model.EnvVariable, len(vars))
-	for _, v := range vars {
-		byName[strings.ToUpper(v.TrimmedKey())] = v
-	}
-
-	description := &Description{Available: true, Generation: generation, Profile: profile.Name, Count: len(vars)}
-	if len(keys) == 0 {
-		for _, name := range sortedNames(vars) {
-			v := byName[strings.ToUpper(name)]
-			description.Vars = append(description.Vars, VarDescription{
-				Name: name, Length: len(v.Value), Fingerprint: Fingerprint(v.Value),
-			})
-		}
-		return description, nil
-	}
-
+	d.Available, d.Profile = true, profile.Name
+	// Never report an old AppliedFingerprint: legacy builds hashed sensitive values.
+	d.Generation = profile.Fingerprint()[:12]
+	selected := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		v, ok := byName[strings.ToUpper(key)]
-		if !ok {
-			description.Missing = append(description.Missing, key)
-			continue
-		}
-		description.Vars = append(description.Vars, VarDescription{
-			Name: v.TrimmedKey(), Length: len(v.Value), Fingerprint: Fingerprint(v.Value),
-		})
+		selected[strings.ToUpper(key)] = true
 	}
-	return description, nil
-}
-
-// Value returns the plaintext value; only env_reveal calls this, after a policy check.
-func (p *Provider) Value(key string) (string, bool, error) {
-	profile, _, err := p.Active()
-	if err != nil {
-		return "", false, err
-	}
-	if profile == nil {
-		return "", false, nil
-	}
-	want := strings.ToUpper(strings.TrimSpace(key))
+	found := make(map[string]bool, len(keys))
 	for _, v := range profile.EnabledVariables() {
-		if strings.ToUpper(v.TrimmedKey()) == want {
-			return v.Value, true, nil
+		name := v.TrimmedKey()
+		upper := strings.ToUpper(name)
+		if len(selected) != 0 && !selected[upper] {
+			continue
+		}
+		found[upper] = true
+		row := VarDescription{Name: name, IsSecret: v.IsSecret}
+		if !v.IsSecret {
+			length := len(v.Value)
+			sum := sha256.Sum256([]byte(v.Value))
+			row.Length, row.Fingerprint = &length, "sha256:"+hex.EncodeToString(sum[:8])
+		}
+		d.Vars = append(d.Vars, row)
+	}
+	sort.Slice(d.Vars, func(i, j int) bool { return d.Vars[i].Name < d.Vars[j].Name })
+	d.Count = len(d.Vars)
+	for _, key := range keys {
+		if !found[strings.ToUpper(key)] {
+			d.Missing = append(d.Missing, key)
 		}
 	}
-	return "", false, nil
+	return d, nil
 }
 
-// ExecuteOptions tunes one command run.
 type ExecuteOptions struct {
-	// Login rebuilds the user environment from the registry first: the Windows
-	// stand-in for a login shell, so values other programs changed after EnvBox
-	// started are picked up the way a newly opened terminal sees them.
-	Login bool
+	Login       bool
+	SecretStdin *string // nil inherits the caller's stdin; an empty selected value is still piped.
 }
 
-// MergedEnvironment layers the active profile over the current process environment.
-// Windows compares variable names case-insensitively, so the key is upper case.
-func (p *Provider) MergedEnvironment() ([]string, error) { return p.Environment(false) }
-
-// Environment is MergedEnvironment with the login switch exposed, so the CLI can
-// offer the same flag as the macOS helper.
-func (p *Provider) Environment(login bool) ([]string, error) { return p.environment(login) }
-
-func (p *Provider) environment(login bool) ([]string, error) {
-	profile, _, err := p.Active()
-	if err != nil {
-		return nil, err
+// selectInput is private: there is no plaintext getter on the provider.
+func selectInput(profile *model.EnvProfile, key *string) (*string, error) {
+	if profile == nil {
+		return nil, errors.New("appenv: 请先激活配置")
 	}
-	base := os.Environ()
-	if login {
-		base = append(base, registryEnvironment()...)
+	if key == nil {
+		return nil, nil
 	}
-	return MergeEnvironment(base, profile), nil
+	if !model.IsValidKey(*key) {
+		return nil, errors.New("appenv: --secret-stdin 需要一个变量名")
+	}
+	for i := range profile.Variables {
+		v := &profile.Variables[i]
+		if strings.EqualFold(v.TrimmedKey(), *key) && v.IsSecret && v.IsEnabled {
+			return &v.Value, nil
+		}
+	}
+	return nil, errors.New("appenv: 激活配置中没有指定的已启用敏感项")
 }
 
-// registryEnvironment reads the user's variables as a process started right now
-// would receive them. An unreadable registry is not fatal: the inherited
-// environment still runs the command, it just may carry stale values.
-func registryEnvironment() []string {
-	entries, err := winsys.NewUserEnvStore().List()
-	if err != nil {
-		return nil
+// childEnvironment strips by ownership/name, not by guessing values. Other profiles'
+// public variables can belong to the caller unless a previous activation actually owned them.
+func childEnvironment(payload *model.VaultPayload, active *model.EnvProfile, inherited []string, registry []winsys.EnvEntry, machinePath *winsys.EnvEntry) map[string]string {
+	managed := make(map[string]bool)
+	for _, name := range payload.AppliedKeys {
+		managed[strings.ToUpper(name)] = true
 	}
-	out := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Name == "" {
-			continue
-		}
-		value := entry.Expanded
-		if value == "" {
-			value = entry.Value
-		}
-		out = append(out, entry.Name+"="+value)
-	}
-	return out
-}
-
-// MergeEnvironment is exported so tests and the CLI share one implementation.
-func MergeEnvironment(base []string, profile *model.EnvProfile) []string {
-	merged := make(map[string]string, len(base)+16)
-	order := make([]string, 0, len(base)+16)
-	for _, kv := range base {
-		idx := strings.Index(kv, "=")
-		if idx <= 0 {
-			continue
-		}
-		name := strings.ToUpper(kv[:idx])
-		if _, seen := merged[name]; !seen {
-			order = append(order, name)
-		}
-		merged[name] = kv[idx+1:]
-	}
-	if profile != nil {
-		for _, v := range profile.EnabledVariables() {
-			name := strings.ToUpper(v.TrimmedKey())
-			if _, seen := merged[name]; !seen {
-				order = append(order, name)
+	for _, profile := range payload.Profiles {
+		for _, v := range profile.Variables {
+			if v.IsSecret || profile.ID == active.ID {
+				managed[strings.ToUpper(v.TrimmedKey())] = true
 			}
-			merged[name] = v.Value
 		}
 	}
-	out := make([]string, 0, len(order))
-	for _, name := range order {
-		out = append(out, name+"="+merged[name])
-	}
-	return out
-}
-
-// Execute runs command through cmd.exe with the merged environment.
-//
-// The command string is passed to `cmd /d /s /c`, which is the same shell an
-// MCP client would get from a terminal, so pipelines and redirection behave as
-// the user expects. Output is captured with a hard cap.
-func (p *Provider) Execute(ctx context.Context, command string, timeout time.Duration, options ExecuteOptions) (*Result, error) {
-	if strings.TrimSpace(command) == "" {
-		return nil, errors.New("appenv: 缺少 command")
-	}
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	env, err := p.environment(options.Login)
-	if err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "cmd.exe", "/d", "/s", "/c", command)
-	cmd.Env = env
-	limit := p.MaxOutputBytes
-	if limit <= 0 {
-		limit = DefaultMaxOutputBytes
-	}
-	stdout := &cappedBuffer{limit: limit}
-	stderr := &cappedBuffer{limit: limit}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	cmd.Stdin = nil
-
-	runErr := cmd.Run()
-	result := &Result{
-		Stdout:    stdout.Bytes(),
-		Stderr:    stderr.Bytes(),
-		Truncated: stdout.truncated || stderr.truncated,
-	}
-	if ctx.Err() == context.DeadlineExceeded {
-		result.TimedOut = true
-		result.ExitCode = -1
-		return result, nil
-	}
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			result.ExitCode = exitErr.ExitCode()
-			return result, nil
+	env := make(map[string]string, len(inherited))
+	for _, entry := range inherited {
+		if entry == "" {
+			continue
 		}
-		return nil, runErr
+		// Windows also passes drive-directory entries of the form =C:=C:\dir.
+		i := strings.IndexByte(entry[1:], '=') + 1
+		if i == 0 {
+			continue
+		}
+		name := strings.ToUpper(entry[:i])
+		if !managed[name] {
+			env[name] = entry[i+1:]
+		}
 	}
-	return result, nil
+	for _, v := range active.PublicVariables() {
+		env[strings.ToUpper(v.TrimmedKey())] = v.Value
+	}
+	// Make all fresh REG_SZ values visible before expanding anything. Never expand
+	// against the broker's original environment or the registry reader's Expanded field.
+	var userPath *winsys.EnvEntry
+	for i := range registry {
+		entry := &registry[i]
+		name := strings.ToUpper(entry.Name)
+		if name == "" || managed[name] {
+			continue
+		}
+		if name == "PATH" && (entry.Type == winsys.RegSZ || entry.Type == winsys.RegExpandSZ) {
+			userPath = entry
+			continue
+		}
+		if entry.Type == winsys.RegSZ {
+			env[name] = entry.Value
+		}
+	}
+	expanded := func(entry *winsys.EnvEntry) string {
+		if entry.Type == winsys.RegExpandSZ {
+			return expandRegistryValue(entry.Value, env)
+		}
+		return entry.Value
+	}
+	if !managed["PATH"] && (machinePath != nil || userPath != nil) {
+		delete(env, "PATH") // the inherited value already mixed old user and system paths
+		if machinePath != nil {
+			env["PATH"] = expanded(machinePath)
+		}
+		if userPath != nil {
+			user := expanded(userPath)
+			if env["PATH"] != "" && user != "" {
+				env["PATH"] += ";"
+			}
+			env["PATH"] += user
+		}
+	}
+	login := make(map[string]string)
+	for i := range registry {
+		entry := &registry[i]
+		name := strings.ToUpper(entry.Name)
+		if name != "" && name != "PATH" && !managed[name] && entry.Type == winsys.RegExpandSZ {
+			login[name] = expanded(entry)
+		}
+	}
+	for name, value := range login {
+		env[name] = value
+	}
+	return env
 }
 
-// Fingerprint is a stable, non-reversible digest used instead of a value.
-func Fingerprint(value string) string {
-	if value == "" {
-		return "sha256:"
+// Unresolved %NAME% references stay literal, as in ExpandEnvironmentStringsW.
+func expandRegistryValue(value string, env map[string]string) string {
+	var b strings.Builder
+	for {
+		before, after, ok := strings.Cut(value, "%")
+		if !ok {
+			b.WriteString(value)
+			break
+		}
+		name, rest, closed := strings.Cut(after, "%")
+		if !closed {
+			b.WriteString(value)
+			break
+		}
+		b.WriteString(before)
+		if v, exists := env[strings.ToUpper(name)]; exists {
+			b.WriteString(v)
+		} else {
+			b.WriteString("%" + name + "%")
+		}
+		value = rest
 	}
-	sum := sha256.Sum256([]byte(value))
-	return "sha256:" + hex.EncodeToString(sum[:])[:16]
-}
-
-func sortedNames(vars []model.EnvVariable) []string {
-	names := make([]string, 0, len(vars))
-	for _, v := range vars {
-		names = append(names, v.TrimmedKey())
-	}
-	sort.Slice(names, func(i, j int) bool { return strings.ToUpper(names[i]) < strings.ToUpper(names[j]) })
-	return names
-}
-
-// cappedBuffer keeps at most limit bytes and remembers that it dropped data.
-type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		b.buf.Write(p[:remaining])
-		b.truncated = true
-		return len(p), nil
-	}
-	b.buf.Write(p)
-	return len(p), nil
-}
-
-func (b *cappedBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]byte(nil), b.buf.Bytes()...)
+	return b.String()
 }

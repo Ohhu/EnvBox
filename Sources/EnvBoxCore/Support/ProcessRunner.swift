@@ -142,7 +142,7 @@ public enum ProcessRunner {
                     try? stderrPipe.fileHandleForWriting.close()
                     try? inputPipe.fileHandleForWriting.close()
                     continuation.resume(
-                        throwing: EnvBoxError.processFailed("无法启动 (executable.lastPathComponent)")
+                        throwing: EnvBoxError.processFailed("无法启动 \(executable.lastPathComponent)")
                     )
                 }
             }

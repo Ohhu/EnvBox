@@ -1,16 +1,16 @@
-﻿<#
+<#
 .SYNOPSIS
     打包 EnvBox for Windows 的发布产物：安装器 + 校验文件。
 
 .DESCRIPTION
     输入是 Scripts/windows/build-windows.ps1 生成的 dist/：
         EnvBox-<version>-Windows-amd64.exe   GUI
-        envbox-amd64.exe                     CLI / MCP
+        envbox-amd64.exe                     CLI
     输出：
         EnvBox-<version>-Windows-amd64-Setup.exe   唯一的正式分发形态（每用户安装）
         SHA256SUMS-windows-amd64.txt               校验值（自更新会交叉核对）
 
-    不做便携 zip：EnvBox 需要有固定路径供 MCP 客户端与开机启动引用，
+    不做便携 zip：EnvBox 需要有固定路径供 CLI 调用方与开机启动引用，
     也需要卸载时清干净注册表残留，便携形态会在这两件事上制造孤儿项。
 
 .PARAMETER SkipInstaller
@@ -88,9 +88,12 @@ $BinDir = Join-Path $StagingDir 'bin'
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 # Windows 文件系统大小写不敏感：GUI 的 EnvBox.exe 与 CLI 的 envbox.exe 不能同目录共存，
-# 因此 CLI 放进 bin\ 子目录，MCP 客户端配置指向 bin\envbox.exe。
+# 因此 CLI 放进 bin\ 子目录，调用方使用 bin\envbox.exe。
 Copy-Item $GuiExe (Join-Path $StagingDir 'EnvBox.exe')
 Copy-Item $CliExe (Join-Path $BinDir 'envbox.exe')
+$SkillDir = Join-Path $StagingDir 'skills/envbox'
+New-Item -ItemType Directory -Force -Path $SkillDir | Out-Null
+Copy-Item (Join-Path $Root 'skills/envbox/SKILL.md') $SkillDir -ErrorAction Stop
 foreach ($extra in @('LICENSE', 'CHANGELOG.md')) {
     $source = Join-Path $Root $extra
     if (Test-Path $source) { Copy-Item $source $StagingDir }

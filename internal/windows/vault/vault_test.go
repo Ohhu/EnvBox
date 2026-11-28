@@ -5,7 +5,9 @@ package vault
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -51,6 +53,66 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if len(loaded.Profiles) != 1 || loaded.Profiles[0].Variables[0].Value != "s3cret" {
 		t.Fatalf("unexpected payload: %+v", loaded)
+	}
+}
+
+// The helper process uses only the temporary vault selected by the parent test.
+func TestCompetingWriter(t *testing.T) {
+	if os.Getenv("ENVBOX_TEST_WRITER") != "1" {
+		return
+	}
+	store, err := NewStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload.Profiles = append(payload.Profiles, model.EnvProfile{ID: "writer", Name: "writer"})
+	if err := store.Save(payload); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStaleWriterCannotOverwriteAnotherProcess(t *testing.T) {
+	for _, seeded := range []bool{false, true} {
+		t.Run(map[bool]string{false: "first-write", true: "existing"}[seeded], func(t *testing.T) {
+			t.Setenv("ENVBOX_CONFIG_DIR", t.TempDir())
+			store, err := NewStore()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seeded {
+				if err := store.Save(samplePayload()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stale, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := exec.Command(os.Args[0], "-test.run=^TestCompetingWriter$")
+			child.Env = append(os.Environ(), "ENVBOX_TEST_WRITER=1")
+			child.Stderr = os.Stderr
+			child.Stdout = os.Stdout
+			if err := child.Run(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Save(stale); !errors.Is(err, ErrConflict) {
+				t.Fatalf("stale save: %v", err)
+			}
+			current, err := store.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.Profiles[len(current.Profiles)-1].ID != "writer" {
+				t.Fatal("lost committed profile")
+			}
+			if err := store.WithWriteLock(func(_ *Store) error { return store.Save(current) }); !errors.Is(err, ErrBusy) {
+				t.Fatalf("concurrent write: %v", err)
+			}
+		})
 	}
 }
 

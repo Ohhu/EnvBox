@@ -15,6 +15,8 @@ import (
 func newTestApp(t *testing.T) *App {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv(winsys.ConfigDirEnv, dir)
+	t.Setenv("ENVBOX_SKIP_BROADCAST", "1")
 	store := &vault.Store{Path: filepath.Join(dir, "vault.envbox"), Provider: &vault.MemoryProvider{ID: "k"}}
 	payload := model.EmptyVaultPayload(model.Now())
 	payload.Profiles = []model.EnvProfile{{
@@ -29,7 +31,7 @@ func newTestApp(t *testing.T) *App {
 	}
 	return &App{
 		store: store,
-		env:   &winsys.EnvStore{KeyPath: `Software\EnvBoxTest\Environment`},
+		env:   &fakeEnv{},
 		shell: &shell.Integration{Dir: dir, ProfilePath: filepath.Join(dir, "profile.ps1")},
 	}
 }
@@ -215,6 +217,7 @@ func TestSaveProfileTrimsNameAndNote(t *testing.T) {
 // access.
 type fakeEnv struct {
 	removed []string
+	entries []winsys.EnvEntry
 }
 
 func TestStateMasksSecretsUntilReveal(t *testing.T) {
@@ -257,7 +260,7 @@ func TestCopyRejectsEmptyValue(t *testing.T) {
 	}
 }
 
-func (f *fakeEnv) List() ([]winsys.EnvEntry, error) { return nil, nil }
+func (f *fakeEnv) List() ([]winsys.EnvEntry, error) { return f.entries, nil }
 
 func (f *fakeEnv) Apply(model.EnvProfile, []string) (winsys.ApplyReport, error) {
 	return winsys.ApplyReport{}, nil
@@ -312,6 +315,7 @@ func TestDeleteActiveProfileClearsMachineState(t *testing.T) {
 // systemVariables is pure: it turns registry entries into the UI list, so the
 // mapping is testable without registry access.
 func TestSystemVariablesFromEntries(t *testing.T) {
+	// A legacy environment may still contain a value already marked private.
 	payload := &model.VaultPayload{AppliedKeys: []string{"demo_token"}}
 	entries := []winsys.EnvEntry{
 		{Name: "DEMO_TOKEN", Value: "plain", Expanded: "plain", Type: winsys.RegSZ},
@@ -332,7 +336,7 @@ func TestSystemVariablesFromEntries(t *testing.T) {
 
 func TestSystemVariablesMarksSensitive(t *testing.T) {
 	vars := systemVariables([]winsys.EnvEntry{{Name: "API_TOKEN", Value: "x", Expanded: "x", Type: winsys.RegSZ}}, &model.VaultPayload{})
-	if len(vars) != 1 || !vars[0].Sensitive {
+	if len(vars) != 1 || !vars[0].Sensitive || vars[0].Value != maskedValue {
 		t.Fatalf("令牌类变量应标记为敏感：%+v", vars)
 	}
 }

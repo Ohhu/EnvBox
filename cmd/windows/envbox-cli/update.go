@@ -4,9 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
-	"strings"
+	"io"
 	"time"
 
 	"github.com/Ohhu/EnvBox/internal/core/apperr"
@@ -15,165 +15,114 @@ import (
 	"github.com/Ohhu/EnvBox/internal/windows/winsys"
 )
 
-// cmdUpdate exposes the updater to scripts and to manual verification. The GUI
-// uses the same service, so behaviour cannot drift between the two.
-// requireInstalled keeps the CLI and GUI on the same rule: development builds
-// never talk to the update service.
-func requireInstalled() {
-	if !winsys.IsInstalled() {
-		failText("开发态不参与更新：请使用安装后的 EnvBox")
-	}
-}
-
-func cmdUpdate(args []string) {
-	action := "check"
-	if len(args) > 0 {
-		action = args[0]
-		args = args[1:]
-	}
-
-	switch action {
-	case "check":
-		requireInstalled()
-		checkForUpdate(args)
-	case "download":
-		requireInstalled()
-		downloadUpdate(args)
-	case "install":
-		requireInstalled()
-		installUpdate()
-	case "pending":
+func cmdUpdate(out io.Writer, cmd command) error {
+	switch cmd.name {
+	case "update settings":
+		return updateSettings(out, cmd.settings)
+	case "update pending":
 		pending, err := update.ReadPending()
 		if err != nil {
-			fail("读取待安装记录失败：%v", err)
+			return fmt.Errorf("读取待安装记录失败：%w", err)
 		}
 		if pending == nil {
-			fmt.Println("没有待安装的更新")
-			return
+			_, err = fmt.Fprintln(out, "没有待安装的更新")
+			return err
 		}
-		encode(pending)
-	case "settings":
-		updateSettings(args)
+		return encode(out, pending)
+	}
+	if !winsys.IsInstalled() {
+		return errors.New("开发态不参与更新：请使用安装后的 EnvBox")
+	}
+	switch cmd.name {
+	case "update check":
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		available, err := update.NewService().Check(ctx)
+		return writeUpdateCheck(out, cmd.json, available, err)
+	case "update download":
+		return downloadUpdate(out)
+	case "update install":
+		return installUpdate(out)
 	default:
-		fmt.Fprintf(os.Stderr, "未知操作：%s（check|download|install|pending|settings）\n", action)
-		os.Exit(1)
+		return errors.New("未知的更新操作")
 	}
 }
 
-func checkForUpdate(args []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	service := update.NewService()
-	available, err := service.Check(ctx)
-	jsonOutput := hasFlag(args, "--json")
+func writeUpdateCheck(out io.Writer, jsonOutput bool, available *update.Available, err error) error {
 	if err != nil {
-		if jsonOutput {
-			encode(map[string]string{"error": apperr.User(err)})
-		} else {
-			fmt.Println(apperr.User(err))
-		}
 		if !update.IsNoOp(err) {
-			os.Exit(1)
+			return fmt.Errorf("检查更新失败：%w", err)
 		}
-		return
+		if jsonOutput {
+			return encode(out, map[string]string{"error": apperr.User(err)})
+		}
+		_, err = fmt.Fprintln(out, apperr.User(err))
+		return err
 	}
 	if jsonOutput {
-		encode(available)
-		return
+		return encode(out, available)
 	}
-	fmt.Printf("发现新版本 %s（当前 %s）\n", available.Version, available.Current)
-	if available.HTMLURL != "" {
-		fmt.Printf("  发布页 %s\n", available.HTMLURL)
+	if _, err = fmt.Fprintf(out, "发现新版本 %s（当前 %s）\n", available.Version, available.Current); err == nil && available.HTMLURL != "" {
+		_, err = fmt.Fprintf(out, "  发布页 %s\n", available.HTMLURL)
 	}
+	return err
 }
 
-func downloadUpdate(args []string) {
+func downloadUpdate(out io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-
 	service := update.NewService()
 	available, err := service.Check(ctx)
 	if err != nil {
 		if update.IsNoOp(err) {
-			fmt.Println(apperr.User(err))
-			return
+			_, err = fmt.Fprintln(out, apperr.User(err))
+			return err
 		}
-		fail("检查更新失败：%v", err)
+		return fmt.Errorf("检查更新失败：%w", err)
 	}
 	pending, err := service.Download(ctx, available)
 	if err != nil {
-		fail("下载安装包失败：%v", err)
+		return fmt.Errorf("下载安装包失败：%w", err)
 	}
-	encode(pending)
+	return encode(out, pending)
 }
 
-func installUpdate() {
+func installUpdate(out io.Writer) error {
 	pending, err := update.ReadPending()
 	if err != nil {
-		fail("读取待安装记录失败：%v", err)
+		return fmt.Errorf("读取待安装记录失败：%w", err)
 	}
 	if pending == nil {
-		fail("没有待安装的更新，请先执行 envbox update download")
+		return errors.New("没有待安装的更新，请先执行 envbox update download")
 	}
-	if err := update.NewService().Install(pending); err != nil {
-		fail("启动安装包失败：%v", err)
+	if err = update.NewService().Install(pending); err != nil {
+		return fmt.Errorf("启动安装包失败：%w", err)
 	}
-	fmt.Printf("安装程序已启动，EnvBox 将退出以完成更新到 %s\n", pending.To)
+	_, err = fmt.Fprintf(out, "已启动 %s 安装程序。\n", pending.To)
+	return err
 }
 
-// updateSettings edits the updater section, keeping UI and CLI on one file.
-func updateSettings(args []string) {
-	current := settings.Load()
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--check":
-			if i+1 >= len(args) {
-				fail("--check 需要取值 off|daily|weekly")
-			}
-			i++
-			value := settings.UpdateCheck(args[i])
-			switch value {
-			case settings.CheckOff, settings.CheckDaily, settings.CheckWeekly:
-				current.Update.Check = value
-			default:
-				fail("--check 只接受 off|daily|weekly")
-			}
-		case "--skip-version":
-			if i+1 >= len(args) {
-				fail("--skip-version 需要版本号")
-			}
-			i++
-			current.Update.SkippedVersion = strings.TrimSpace(args[i])
-		case "--clear-skip":
-			current.Update.SkippedVersion = ""
-		default:
-			fail("未知参数：%s", args[i])
+func updateSettings(out io.Writer, p settingsPatch) error {
+	if p.check == "" && p.skip == nil {
+		current, err := settings.Read()
+		if err != nil {
+			return err
 		}
+		return encode(out, current)
 	}
-	if err := current.Save(); err != nil {
-		fail("保存设置失败：%v", err)
-	}
-	encode(current)
-}
-
-func hasFlag(args []string, flag string) bool {
-	for _, arg := range args {
-		if arg == flag {
-			return true
+	var saved settings.Settings
+	err := settings.Mutate(func(s *settings.Settings) error {
+		if p.check != "" {
+			s.Update.Check = p.check
 		}
+		if p.skip != nil {
+			s.Update.SkippedVersion = *p.skip
+		}
+		saved = *s
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("保存设置失败：%w", err)
 	}
-	return false
-}
-
-// failText reports an already formatted message; use it when the text comes from
-// an error instead of a literal, so vet does not treat it as a format string.
-func failText(message string) {
-	fmt.Fprintln(os.Stderr, apperr.FromString(message))
-	os.Exit(1)
-}
-
-func fail(format string, values ...any) {
-	fmt.Fprintln(os.Stderr, apperr.FromString(fmt.Sprintf(format, values...)))
-	os.Exit(1)
+	return encode(out, saved)
 }

@@ -2,9 +2,7 @@
 
 // Package apply turns a stored profile into the live user environment.
 //
-// Order matters: write the registry, tell Explorer, write the PowerShell snapshot,
-// and only then record what was applied. If any step fails the vault is left
-// untouched so the UI can retry without lying about the current state.
+// Replace the potentially legacy plaintext snapshot before publishing a new activation.
 package apply
 
 import (
@@ -45,9 +43,26 @@ type Service struct {
 
 // Activate applies the profile identified by id or name (case-insensitive).
 func (s *Service) Activate(reference string) (*Report, error) {
+	return s.withWriteLock(func(locked *Service) (*Report, error) { return locked.activate(reference) })
+}
+
+// Hold ownership across registry/snapshot writes and the corresponding vault commit.
+func (s *Service) withWriteLock(action func(*Service) (*Report, error)) (*Report, error) {
 	if s.Store == nil || s.Env == nil {
 		return nil, errors.New("apply: 服务未初始化")
 	}
+	var report *Report
+	err := s.Store.WithWriteLock(func(store *vault.Store) error {
+		locked := *s
+		locked.Store = store
+		var err error
+		report, err = action(&locked)
+		return err
+	})
+	return report, err
+}
+
+func (s *Service) activate(reference string) (*Report, error) {
 	payload, err := s.Store.Load()
 	if err != nil {
 		return nil, err
@@ -63,13 +78,43 @@ func (s *Service) Activate(reference string) (*Report, error) {
 	}
 
 	report := &Report{Profile: profile.Name}
-	applied, err := s.Env.Apply(*profile, payload.AppliedKeys)
-	if err != nil {
-		return nil, err
+	public := *profile
+	public.Variables = profile.PublicVariables()
+	if s.Shell != nil {
+		if err := s.Shell.WriteActivation(public); err != nil {
+			return report, fmt.Errorf("apply: 更新 PowerShell 快照失败：%w", err)
+		}
 	}
-	report.Applied = applied.Applied
-	report.Stale = applied.Stale
-	report.Warnings = append(report.Warnings, applied.Warnings...)
+	applied, err := s.Env.Apply(public, payload.AppliedKeys)
+	report.Applied, report.Stale, report.Warnings = applied.Applied, applied.Stale, applied.Warnings
+	if err != nil {
+		// A partial write must not orphan a newly managed name: it may be marked
+		// sensitive on the next edit. Keep the old cleanup list, plus only names
+		// the writer confirms it wrote. Never advance the active profile here.
+		if len(applied.Applied) != 0 {
+			known := make(map[string]bool, len(payload.AppliedKeys))
+			for _, name := range payload.AppliedKeys {
+				known[strings.ToUpper(name)] = true
+			}
+			for _, name := range applied.Applied {
+				if upper := strings.ToUpper(name); !known[upper] {
+					payload.AppliedKeys = append(payload.AppliedKeys, name)
+					known[upper] = true
+				}
+			}
+			payload.AppliedFingerprint = nil
+			if saveErr := s.Store.Save(payload); saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("apply: 记录已写入变量 %s 失败：%w", strings.Join(applied.Applied, ", "), saveErr))
+			}
+		}
+		// Do not publish a staged snapshot as though the profile was activated.
+		if s.Shell != nil {
+			if cleanup := s.Shell.RemoveActivation(); cleanup != nil {
+				err = errors.Join(err, fmt.Errorf("apply: 删除 PowerShell 快照失败：%w", cleanup))
+			}
+		}
+		return report, err
+	}
 
 	// Broadcast failures are not fatal: the registry is already correct and only
 	// already-running processes miss the notification. The call is asynchronous
@@ -81,49 +126,43 @@ func (s *Service) Activate(reference string) (*Report, error) {
 		}
 	}
 
-	if s.Shell != nil {
-		if err := s.Shell.WriteActivation(*profile); err != nil {
-			report.Warnings = append(report.Warnings, "PowerShell 快照写入失败："+apperr.User(err))
-		}
-	}
-
 	payload.ActiveProfileID = &profile.ID
 	payload.AppliedKeys = applied.Applied
 	fingerprint := profile.Fingerprint()
 	payload.AppliedFingerprint = &fingerprint
-	report.Generation = fingerprint[:12]
-
 	if err := s.Store.Save(payload); err != nil {
 		return report, fmt.Errorf("apply: 环境已写入，但记录激活状态失败：%w", err)
 	}
+	report.Generation = fingerprint[:12]
 	return report, nil
 }
 
 // Deactivate removes every variable the last activation wrote.
-func (s *Service) Deactivate() (*Report, error) {
-	if s.Store == nil || s.Env == nil {
-		return nil, errors.New("apply: 服务未初始化")
-	}
+func (s *Service) Deactivate() (*Report, error) { return s.withWriteLock((*Service).deactivate) }
+
+func (s *Service) deactivate() (*Report, error) {
 	payload, err := s.Store.Load()
 	if err != nil {
 		return nil, err
 	}
 
 	report := &Report{}
+	// Try both cleanup steps. If either fails, keep the old ownership record for
+	// retry instead of claiming that the machine is clean.
+	var snapErr error
+	if s.Shell != nil {
+		if err := s.Shell.RemoveActivation(); err != nil {
+			snapErr = fmt.Errorf("apply: 删除 PowerShell 快照失败：%w", err)
+		}
+	}
 	removed, err := s.Env.Remove(payload.AppliedKeys)
-	if err != nil {
+	report.Stale = removed
+	if err = errors.Join(err, snapErr); err != nil {
 		return report, err
 	}
-	report.Stale = removed
-
 	if s.Broadcast != nil {
 		if err := broadcastWithDeadline(s.Broadcast, BroadcastTimeout); err != nil {
 			report.Warnings = append(report.Warnings, "未能通知已打开的程序："+apperr.User(err))
-		}
-	}
-	if s.Shell != nil {
-		if err := s.Shell.RemoveActivation(); err != nil {
-			report.Warnings = append(report.Warnings, "删除 PowerShell 快照失败："+apperr.User(err))
 		}
 	}
 
