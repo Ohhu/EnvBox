@@ -7,13 +7,12 @@ struct SidebarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Namespace private var selectionNamespace
-    @State private var profileToDelete: EnvProfile?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             brandHeader
                 .padding(.horizontal, 18)
-                .padding(.top, 36)
+                .padding(.top, 16)
                 .padding(.bottom, 22)
 
             systemRow
@@ -35,24 +34,7 @@ struct SidebarView: View {
                 .fill(EnvBoxTheme.hairline(for: scheme))
                 .frame(width: 1)
         }
-        .confirmationDialog(
-            "删除配置？",
-            isPresented: Binding(
-                get: { profileToDelete != nil },
-                set: { if !$0 { profileToDelete = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: profileToDelete
-        ) { profile in
-            Button("删除“\(profile.name)”", role: .destructive) {
-                let id = profile.id
-                profileToDelete = nil
-                Task { await model.deleteProfile(id) }
-            }
-            Button("取消", role: .cancel) { profileToDelete = nil }
-        } message: { _ in
-            Text("配置文件与变量将被永久删除。如果它当前已启用，EnvBox 会先停用并清理环境变量。")
-        }
+
     }
 
     private var brandHeader: some View {
@@ -135,7 +117,7 @@ struct SidebarView: View {
                 .foregroundStyle(EnvBoxTheme.textSecondary(for: scheme).opacity(0.65))
             Spacer()
             Button {
-                model.presentNewProfile()
+                model.perform(.newProfile)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
@@ -144,6 +126,7 @@ struct SidebarView: View {
                     .background(Color.primary.opacity(0.045), in: Circle())
             }
             .buttonStyle(.plain)
+            .disabled(!model.canPerform(.newProfile))
             .help("新建配置")
             .accessibilityLabel("新建配置")
         }
@@ -180,7 +163,7 @@ struct SidebarView: View {
             isActive: model.activeProfileID == profile.id,
             namespace: selectionNamespace,
             onDelete: {
-                profileToDelete = profile
+                model.pendingDeletion = .profile(id: profile.id, name: profile.name)
             }
         )
     }

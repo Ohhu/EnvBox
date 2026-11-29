@@ -6,6 +6,9 @@ All notable changes to EnvBox are documented here.
 
 ### Changed
 
+- macOS uses its system menu and unified toolbar; Windows restores the system caption and adds a native window menu. Apply now targets the selected profile on both hosts.
+- Settings can install the bundled Skill for Claude Code, Codex or Cursor without overwriting user files, or copy a path-specific installation prompt for another agent.
+
 - Replaced the MCP server and reveal policy with a bundled `envbox` skill and `envbox exec --secret-stdin KEY -- PROGRAM [ARGS...]`. Only enabled public variables reach the OS, shell snapshots and child environment. On upgrade, reapply the active profile and restart clients holding the old environment.
 - Fixed CLI help for individual commands, loss of large macOS command output, and Windows update checks that hid a pending download.
 - Windows imports accept `--password-stdin`; competing vault writes now fail explicitly rather than overwrite another change.

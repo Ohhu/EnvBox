@@ -2,6 +2,8 @@
 
 > 决策记录（2026-11-05）。目标：让 macOS 与 Windows 共用同一份界面代码，同时保留各自的系统集成。
 
+> **现行实现**：本文保留 Web UI 单源原型的设计背景；macOS 正式入口仍为 SwiftUI，Windows 正式入口为 WebView2。窗口、菜单、快捷键及 Agent 设置的当前约定见[桌面交互兼容矩阵](DESKTOP-COMPATIBILITY.md)。
+
 ## 结论
 
 界面收敛到 **`shared/ui/assets`** 一份源码，两端只是"宿主 + 传输层"不同：
@@ -47,36 +49,9 @@
 后端小改动：`ProfileView` 增加 `updatedAt`（`internal/core/model.Timestamp.ISO8601()`），
 让两端都能渲染"最后修改"这个统计卡；Go 单测已通过。
 
-## 窗口外壳（Windows）
+## 发布版窗口外壳
 
-原生标题栏和页面背景是两套材质，接缝无法消除，所以 Windows 侧改成 **frameless + 自绘标题条**，
-和 macOS 的 `.hiddenTitleBar` + 顶部拖拽区对齐：
-
-- 38px 高的透明标题条，背景就是页面的极光渐变，不再有独立标题栏
-- 拖拽用 Wails 的 `--wails-draggable: drag`（页面需显式 import `/wails/runtime.js`，Wails 不会自动注入）
-- 右侧三个 46×30 的窗口按钮：最小化 / 最大化 / 关闭，关闭态悬停变红；点击走 `window-minimise`、
-  `window-toggle-maximise`、`window-close` 三个 dispatch action，由 `main.go` 调 Wails 窗口 API
-- 双击标题条切换最大化（Wails 只在 macOS 内置这个行为）
-- macOS 宿主不走 Wails，标题条只预留 78px 给红绿灯
-- 保留系统阴影与 Win11 圆角（`DisableFramelessWindowDecorations` 默认 false）
-
-代价：Windows 11 的悬停"布局"菜单（Snap Layouts）依赖原生标题栏，frameless 后没有；如需保留，
-把 `Frameless` 关掉即可回到原生标题栏，页面里的按钮会自动隐藏。
-
-## 侧栏与窗口的关系
-
-侧栏是窗口结构的一部分，不是标题栏下面的一个区块：
-
-```css
-.shell { display: grid; grid-template-columns: 252px 1fr; grid-template-rows: 38px 1fr; }
-.sidebar { grid-column: 1; grid-row: 1 / span 2; }  /* 从窗口顶边到窗口底边 */
-.titlebar { grid-column: 2; grid-row: 1; }           /* 只覆盖内容区 */
-.content { grid-column: 2; grid-row: 2; }
-```
-
-因此侧栏的背景和右侧分隔线一直延伸到窗口顶边，和 macOS 的全尺寸内容视图一致（红绿灯浮在侧栏上方）。
-标题栏不再横跨侧栏，所以侧栏顶部 38px 单独放了一个 `--wails-draggable: drag` 的透明拖拽层，
-否则那块区域拖不动窗口。
+Windows 使用系统标题栏和窗口原生菜单，网页布局直接从内容区开始，不预留 38px 的伪标题栏或拖拽层。macOS 的全局菜单、红绿灯和统一工具栏由 SwiftUI 管理。历史截图中的自绘 Windows 标题栏不再作为验收基准。
 
 侧栏选中态是**一个**绝对定位的胶囊（`#selection-pill`），由 `positionSelection()` 移到当前行，
 高度随系统行（52px）与配置行（50px）动画过渡。系统环境和配置共用同一个高亮元素，所以切换时

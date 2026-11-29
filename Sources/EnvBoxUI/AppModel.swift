@@ -111,12 +111,20 @@ final class AppModel {
     var searchText = ""
     var filter: VariableFilter = .all
     var revealedKeys: Set<String> = []
-    var revealAllSensitive = false
+    // A manual hide/show overrides the display default for this session only.
+    private var revealOverride: Bool?
+    var revealAllSensitive: Bool {
+        get { revealOverride ?? !payload.settings.concealSensitiveValues }
+        set { revealOverride = newValue; revealedKeys.removeAll() }
+    }
     var isApplying = false
     var applyingProfileID: UUID?
     var isTogglingShellIntegration = false
     var sheet: SheetRoute?
     var alert: AppAlert?
+    var pendingDeletion: DeletionRequest?
+    var isChoosingImportFile = false
+    var searchFocusRequest = 0
     var toast: ToastMessage?
     var menuActionError: String?
     var hasUnsavedChanges = false
@@ -376,14 +384,12 @@ final class AppModel {
 
     func isRevealed(system variable: SystemVariable) -> Bool {
         if !variable.isSensitive { return true }
-        if revealAllSensitive || !payload.settings.concealSensitiveValues { return true }
-        return revealedKeys.contains("system:\(variable.key)")
+        return revealAllSensitive != revealedKeys.contains("system:\(variable.key)")
     }
 
     func isRevealed(profile variable: EnvVariable) -> Bool {
         if !variable.isSecret { return true }
-        if revealAllSensitive || !payload.settings.concealSensitiveValues { return true }
-        return revealedKeys.contains("variable:\(variable.id.uuidString)")
+        return revealAllSensitive != revealedKeys.contains("variable:\(variable.id.uuidString)")
     }
 
     func toggleReveal(system variable: SystemVariable) {
@@ -398,7 +404,6 @@ final class AppModel {
 
     func concealSensitiveValues() {
         revealAllSensitive = false
-        revealedKeys.removeAll()
     }
 
     func hideAllSensitiveValues() {
@@ -736,7 +741,7 @@ final class AppModel {
 
     func quickSwitch(_ profileID: UUID) async {
         menuActionError = nil
-        guard !isApplying else { return }
+        guard isVaultUnlocked, !isApplying, !hasBlockingPresentation, !hasNativeModal else { return }
         guard let profile = payload.profile(id: profileID) else { return }
         if isActive(profileID: profileID), payload.appliedFingerprint == profile.fingerprint() {
             return
@@ -756,9 +761,14 @@ final class AppModel {
         }
     }
 
-    func reapplyActiveProfile() {
-        guard let id = payload.activeProfileID, !isApplying else { return }
-        Task { await applyProfile(id) }
+    /// Both the detail button and the window command operate on the visible selection.
+    func applySelectedProfile() {
+        guard canPerform(.applySelected), let profile = selectedProfile else { return }
+        if isActive(profileID: profile.id), !activeProfileNeedsApply {
+            Task { await applyProfile(profile.id) }
+        } else {
+            requestApply(profile.id)
+        }
     }
 
     func requestDeactivate() {
@@ -879,9 +889,6 @@ final class AppModel {
         payload.settings.shellIntegrationEnabled && (shellStatus?.isInstalled ?? false)
     }
 
-    var cliPath: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/envbox").path }
-    var skillPath: String { Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/skills/envbox/SKILL.md").path }
-
     // MARK: - Login item
 
     var launchAtLogin: Bool { payload.settings.launchAtLogin }
@@ -958,7 +965,8 @@ final class AppModel {
         guard requireVaultUnlocked() else { return }
         guard payload.settings.concealSensitiveValues != value else { return }
         payload.settings.concealSensitiveValues = value
-        if value { revealAllSensitive = false }
+        revealOverride = nil
+        revealedKeys.removeAll()
         payload.touch()
         scheduleSave()
     }
@@ -974,6 +982,9 @@ final class AppModel {
     // MARK: - Import and export
 
     func presentImportPanel() {
+        guard canPerform(.importProfiles) else { return }
+        isChoosingImportFile = true
+        defer { isChoosingImportFile = false }
         let panel = NSOpenPanel()
         panel.title = "导入 EnvBox 加密配置"
         panel.message = "选择一个 .envbox 配置文件"
@@ -991,12 +1002,21 @@ final class AppModel {
            Date().timeIntervalSince(lastImportRequestDate) < 3 {
             return
         }
+        guard !hasBlockingPresentation, !hasNativeModal else {
+            showToast("请先完成当前操作，再重新打开配置文件。", style: .warning)
+            return
+        }
         lastImportRequestPath = path
         lastImportRequestDate = Date()
         Task { await prepareImport(from: url) }
     }
 
     private func prepareImport(from url: URL) async {
+        // File-open requests may be delivered again after an editor has opened.
+        guard !hasBlockingPresentation else {
+            showToast("请先完成当前操作，再重新打开配置文件。", style: .warning)
+            return
+        }
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {

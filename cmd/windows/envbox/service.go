@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ohhu/EnvBox/internal/core/agentskill"
 	"github.com/Ohhu/EnvBox/internal/core/apperr"
 	"github.com/Ohhu/EnvBox/internal/core/buildinfo"
 	"github.com/Ohhu/EnvBox/internal/core/model"
@@ -29,6 +30,8 @@ import (
 // App is the single service the frontend talks to. Everything travels through
 // Dispatch with a JSON payload so the binding surface stays two methods wide.
 type App struct {
+	setMenuState func(menuState)
+	agentMu      sync.Mutex
 	// vaultMu serialises vault read-modify-write cycles: the JSON API serves
 	// requests concurrently and every profile mutation is load → edit → save.
 	// Long operations (update download, installer launch) stay outside it so the
@@ -161,8 +164,9 @@ type AutostartView struct {
 
 // Payload is what Dispatch returns to the frontend.
 type Payload struct {
-	OK      bool   `json:"ok"`
-	Message string `json:"message,omitempty"`
+	AgentSetup *agentskill.Setup `json:"agentSetup,omitempty"`
+	OK         bool              `json:"ok"`
+	Message    string            `json:"message,omitempty"`
 	// Value carries one plaintext answer (reveal) to a caller that asked for it
 	// by id, so /api/state can keep secrets masked.
 	Value string     `json:"value,omitempty"`
@@ -338,12 +342,39 @@ func (a *App) Dispatch(action string, rawPayload string) (*Payload, error) {
 	defer cancel()
 
 	switch action {
-	case "window-minimise", "window-toggle-maximise", "window-close":
-		// Window chrome lives in the frameless UI now; the host owns the native calls.
-		if a.notify != nil {
-			a.notify(action)
+	case "menu-state":
+		var flags menuState
+		if err := decode(rawPayload, &flags); err != nil {
+			return &Payload{Message: userMessage(err)}, nil
+		}
+		if a.setMenuState != nil {
+			a.setMenuState(flags)
 		}
 		return &Payload{OK: true}, nil
+	case "agent-status", "install-agent-skill":
+		a.agentMu.Lock()
+		defer a.agentMu.Unlock()
+		home, _ := os.UserHomeDir()
+		installer := agentskill.Installer{Home: home, CLI: installedPath("bin", "envbox.exe"), Skill: installedPath("skills", "envbox", "SKILL.md")}
+		result := &Payload{OK: true}
+		if action == "install-agent-skill" {
+			var args struct {
+				Agent string `json:"agent"`
+			}
+			err := decode(rawPayload, &args)
+			if err == nil {
+				err = installer.Install(args.Agent)
+			}
+			if err != nil {
+				result.OK = false
+				result.Message = userMessage(err)
+			} else {
+				result.Message = "Skill 已安装，请在 Agent 中开启新会话。"
+			}
+		}
+		setup := installer.Inspect()
+		result.AgentSetup = &setup
+		return result, nil
 	case "apply":
 		return a.applyProfile(rawPayload)
 	case "deactivate":

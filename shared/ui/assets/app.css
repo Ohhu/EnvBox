@@ -67,12 +67,11 @@ html, body {
   z-index: 1;
   display: grid;
   grid-template-columns: var(--z-sidebar) minmax(0, 1fr);
-  grid-template-rows: 38px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100%;
 }
-.sidebar { grid-column: 1; grid-row: 1 / span 2; }
-.titlebar { grid-column: 2; grid-row: 1; }
-.content { grid-column: 2; grid-row: 2; }
+.sidebar { grid-column: 1; }
+.content { grid-column: 2; }
 
 .boot {
   position: fixed;
@@ -89,7 +88,7 @@ html, body {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 50px 12px 14px;
+  padding: 22px 12px 14px;
   border-right: 1px solid var(--c-hairline);
   background: linear-gradient(180deg, var(--c-sidebar), transparent 92%);
   backdrop-filter: blur(28px) saturate(140%);
@@ -841,36 +840,16 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 
-/* --- frameless title strip ---
-   The native frame is gone on Windows, so the window edge comes from the page:
-   a 38px transparent strip that drags the window, with the three caption buttons
-   at the right. macOS keeps its traffic lights, so the strip only reserves space
-   for them. */
-
-.titlebar { height: 38px; display: flex; align-items: center; }
-.sidebar-drag { position: absolute; top: 0; left: 0; right: 0; height: 38px; --wails-draggable: drag; }
-
-.tb-controls { display: none; margin-left: auto; height: 100%; align-items: stretch; }
-body[data-host='win'] .tb-controls { display: flex; }
-
-.tb-btn {
-  width: 46px;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--c-text-secondary);
-  display: grid;
-  place-items: center;
-  cursor: default;
-  border-radius: 0;
-  transition: background var(--motion-fast) var(--motion-ease), color var(--motion-fast) var(--motion-ease);
-}
-.tb-btn svg { width: 11px; height: 11px; }
-.tb-btn:hover { background: var(--c-raised); color: var(--c-text); }
-.tb-btn.close:hover { background: #e81123; color: #fff; }
-.tb-btn:active { background: var(--c-panel-strong); }
-.tb-btn.close:active { background: #c50f1f; }
-
+.agent-body, .agent-files { padding: 12px 16px; }
+.agent-picker, .agent-file { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+.agent-picker label { font-weight:600; margin-right:auto; }
+.agent-status { margin:8px 0 4px; color:var(--c-text-secondary); font-size:var(--fs-caption); }
+.agent-status strong { color:var(--c-text); }
+.agent-path { overflow-wrap:anywhere; word-break:break-word; user-select:text; color:var(--c-text-secondary); font-size:var(--fs-caption); }
+.agent-file { margin-top:8px; } .agent-file code { flex:1; min-width:0; }
+.agent-files { border-top:1px solid var(--c-hairline); font-size:var(--fs-caption); }
+.agent-files summary { cursor:pointer; }
+.agent-panel :focus-visible { outline:2px solid var(--brand-aqua); outline-offset:2px; }
 /* MCP wiring block: single-column row, the snippet takes the full width. */
 .setting.wide { grid-template-columns: 1fr; }
 .setting.wide .chips { display: inline-flex; margin-top: 10px; }

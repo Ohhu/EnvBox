@@ -36,6 +36,11 @@ let package = Package(
             name: "EnvBoxCoreTests",
             dependencies: ["EnvBoxCore"],
             path: "Tests/EnvBoxCoreTests"
+        ),
+        .testTarget(
+            name: "EnvBoxUITests",
+            dependencies: ["EnvBoxUI", "EnvBoxCore"],
+            path: "Tests/EnvBoxUITests"
         )
     ],
     swiftLanguageVersions: [.v5]

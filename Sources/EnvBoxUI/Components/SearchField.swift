@@ -2,6 +2,7 @@ import EnvBoxCore
 import SwiftUI
 
 struct SearchField: View {
+    @Environment(AppModel.self) private var model
     @Binding var text: String
     let placeholder: String
     @Environment(\.colorScheme) private var scheme
@@ -16,6 +17,7 @@ struct SearchField: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .focused($isFocused)
+                .onChange(of: model.searchFocusRequest) { isFocused = true }
             if !text.isEmpty {
                 Button {
                     text = ""

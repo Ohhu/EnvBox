@@ -4,7 +4,7 @@ description: 使用 EnvBox 激活配置中的令牌、密码或 Cookie 运行用
 compatibility: 需要安装支持 --secret-stdin 的 EnvBox（Windows 或 macOS）。
 ---
 
-从 EnvBox 设置 → CLI 与 Skill 取得本机 CLI 的完整路径。下文用 `envbox` 代指它；Windows 默认是 `%LOCALAPPDATA%\Programs\EnvBox\bin\envbox.exe`，macOS 默认是 `/Applications/EnvBox.app/Contents/Helpers/envbox`。Windows PowerShell 用 `& $cli` 调用带空格的完整路径。
+先读取本技能目录中的 `CLI_PATH.txt`（若存在）。它是本机 EnvBox CLI 的单行绝对路径，不是脚本；请以单一可执行文件路径传参，不要拼接 Shell 命令或使用 eval。仅用 `--version` 验证。文件缺失、路径失效或不是用户认可的安装位置时，从 EnvBox 设置中的 Agent 接入（CLI 与 Skill）取得实际路径，不要猜测或下载替代程序。下文以 `envbox` 代指它，Windows PowerShell 调用形式为 `& $cli --version`。
 
 先确定用户要用的键名、目标程序和目的地；不明确就询问，不要猜测凭据接收方。用 `envbox describe KEY` 确认激活配置里有这个键且 `isSecret` 为真。只有键名和标记，没有值。没有激活配置，或键缺失、未启用、未标敏感时，请用户在 EnvBox 中处理，不要改读系统环境或旧快照。
 

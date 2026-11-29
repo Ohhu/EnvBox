@@ -108,18 +108,6 @@ func main() {
 			if app != nil {
 				app.Quit()
 			}
-		case "window-minimise":
-			if mainWindow != nil {
-				mainWindow.Minimise()
-			}
-		case "window-toggle-maximise":
-			if mainWindow != nil {
-				mainWindow.ToggleMaximise()
-			}
-		case "window-close":
-			if mainWindow != nil {
-				mainWindow.Hide()
-			}
 		}
 	})
 	if err != nil {
@@ -173,15 +161,16 @@ func main() {
 		MinWidth:  980,
 		MinHeight: 640,
 		URL:       startURL,
-		// Frameless: the shared UI draws its own 38px title strip so the window
-		// edge is continuous with the content, the same way the macOS build uses
-		// .hiddenTitleBar. Wails keeps the Aero shadow and Win11 rounded corners.
-		Frameless: true,
+		// Keep the system caption for keyboard access, Win11 Snap and system DPI.
+		Frameless: false,
 	})
+	service.setMenuState = attachWindowMenu(mainWindow)
 
 	// Closing the window leaves EnvBox in the notification area, the same contract
 	// the macOS build has with the menu bar: the app runs until it is told to quit.
-	mainWindow.OnWindowEvent(events.Common.WindowClosing, func(event *application.WindowEvent) {
+	// A hook runs before Wails' built-in destruction listener; a second listener races it.
+	// App.Quit (tray, updater and installer) goes through application shutdown, not this hook.
+	mainWindow.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		event.Cancel()
 		mainWindow.Hide()
 	})

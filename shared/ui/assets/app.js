@@ -1,4 +1,6 @@
 import { bridge } from "./bridge.js";
+import { agentSection, agentAction, selectAgent, needsAgentStatus } from "./agent-settings.js";
+import { menuAvailability, acceptsCommand, settingsChord, modalKeyAction } from "./menu-commands.js";
 import { icon, symbolIcon } from "./icons.js";
 
 const params = new URLSearchParams(location.search);
@@ -125,8 +127,7 @@ function toast(message, isError) {
 function sidebarHTML() {
   const data = state.data;
   const active = data.profiles.find(function (p) { return p.active; });
-  let html = '<div class="sidebar-drag" aria-hidden="true"></div>';
-  html += '<header class="brand">'
+  let html = '<header class="brand">'
     + '<span class="brand-mark">' + icon("box", 19) + '</span>'
     + '<span style="min-width:0">'
     + '<div class="brand-title">EnvBox</div>'
@@ -381,7 +382,7 @@ function settingsHTML() {
   html += '<div class="settings-grid">';
 
   html += '<div class="panel"><div class="panel-head"><h3>常规</h3></div>'
-    + settingRow("开机启动 EnvBox", "登录后自动在后台运行，菜单栏常驻。", switchHTML("autostart", data.autostart.enabled))
+    + settingRow("登录时启动 EnvBox", "登录后在系统托盘保持运行。", switchHTML("autostart", data.autostart.enabled))
     + settingRow("自动检查更新", "只访问 GitHub Releases，可随时关闭。", selectHTML("check", settings.check, [["off", "关闭"], ["daily", "每天"], ["weekly", "每周"]]))
     + '</div>';
 
@@ -392,10 +393,7 @@ function settingsHTML() {
       + (shell.installed ? "移除" : "安装") + '</button>')
     + '</div>';
 
-  html += '<div class="panel"><div class="panel-head"><h3>CLI 与 Skill</h3></div>'
-    + settingRow("命令行", esc(data.cliPath), '<button class="btn" data-act="copy-cli-path">' + icon("copy", 13) + '复制路径</button>')
-    + settingRow("EnvBox Skill", esc(data.skillPath), '<button class="btn" data-act="copy-skill-path">' + icon("copy", 13) + '复制路径</button>')
-    + '</div>';
+  html += '<div id="agent-settings">' + agentSection(data, esc) + '</div>';
 
   const meta = [];
   if (settings.lastCheckAt) meta.push("上次检查 " + fmtRelative(settings.lastCheckAt));
@@ -411,7 +409,7 @@ function settingsHTML() {
 
   html += '<div class="panel"><div class="panel-head"><h3>数据</h3></div>'
     + settingRow("加密导入", "读取其他平台导出的 .envbox。重名配置自动改名，不会覆盖现有配置。", '<button class="btn" data-act="import">导入 .envbox</button>')
-    + settingRow("加密导出", "使用独立密码保护的可移植 .envbox 文件。", '<button class="btn" data-act="export">导出全部配置</button>')
+    + settingRow("加密导出", "使用独立密码保护的可移植 .envbox 文件。", '<button class="btn" data-act="export"' + (data.profiles.length ? '' : ' disabled') + '>导出全部配置</button>')
     + settingRow("配置库位置", "AES-256-GCM 加密，密钥由系统钥匙串/DPAPI 保护。", '<span class="setting-value">仅本机</span>')
     + '</div>';
 
@@ -512,7 +510,7 @@ function openDialog(dialog) {
     state.dialog = Object.assign({ cancelLabel: "取消", confirmLabel: "确定" }, dialog, { resolve: resolve });
     render();
     const target = document.getElementById("f-passphrase")
-      || document.querySelector('[data-act="dialog-confirm"]');
+      || document.querySelector(dialog.danger ? '[data-act="dialog-cancel"]' : '[data-act="dialog-confirm"]');
     if (target) target.focus();
   });
 }
@@ -606,6 +604,18 @@ function positionSelection() {
   selectionState = { top: top, height: height, visible: true };
 }
 
+let renderedSheet, renderedDialog, savingSheet = null, revealEpoch = 0;
+function syncSheetControls() {
+  const panel = els.sheet.querySelector('[data-sheet]');
+  if (!panel) return;
+  const locked = savingSheet === state.sheet;
+  panel.setAttribute('aria-busy', String(locked));
+  for (const input of panel.querySelectorAll('input,textarea,select')) input.disabled = locked;
+  const save = panel.querySelector('[data-act="sheet-save"]');
+  save.dataset.label ||= save.textContent;
+  save.disabled = locked || state.busy;
+  save.textContent = locked ? '保存中…' : save.dataset.label;
+}
 function render() {
   if (!state.data) return;
   els.boot.hidden = true;
@@ -617,8 +627,60 @@ function render() {
   if (nav) nav.scrollTop = scrollTop;
   positionSelection();
   els.content.innerHTML = state.view === "system" ? systemHTML() : state.view === "settings" ? settingsHTML() : profileHTML();
-  els.sheet.innerHTML = dialogHTML() + sheetHTML();
+  // Drafts live in the form controls. A late async response must not replace them.
+  if (state.sheet !== renderedSheet || state.dialog !== renderedDialog) {
+    els.sheet.innerHTML = dialogHTML() + sheetHTML();
+    renderedSheet = state.sheet; renderedDialog = state.dialog;
+  }
+  els.root.inert = Boolean(state.sheet || state.dialog);
+  syncSheetControls();
+  syncMenu();
+  if (state.view === "settings" && needsAgentStatus()) performAgentAction("agent-refresh");
 }
+
+// Repaint only this section: a slow disk read must not replace another view or dialog.
+function updateAgentSection() {
+  const panel = document.getElementById("agent-settings");
+  if (!panel) return;
+  const open = panel.querySelector("details")?.open;
+  const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+  panel.innerHTML = agentSection(state.data, esc);
+  if (open) panel.querySelector("details").open = true;
+  if (focused) {
+    const next = focused.id ? document.getElementById(focused.id) : Array.from(panel.querySelectorAll('[data-act]')).find(b => b.dataset.act === focused.dataset.act);
+    (next && !next.disabled ? next : panel.querySelector('#agent-choice:not(:disabled)'))?.focus({preventScroll:true});
+  }
+}
+
+function performAgentAction(action) {
+  return agentAction(action, {data:state.data, bridge, copy:copyValue, update:updateAgentSection});
+}
+
+let lastMenu = "", menuWrites = Promise.resolve();
+function syncMenu() {
+  if (backendKind !== "http") return;
+  const flags = menuAvailability(state), key = JSON.stringify(flags);
+  if (key === lastMenu) return;
+  lastMenu = key;
+  menuWrites = menuWrites.then(() => bridge.dispatch("menu-state", flags)).catch(() => { lastMenu = ""; });
+}
+
+window.addEventListener("envbox-command", event => {
+  if (acceptsCommand(event.detail, menuAvailability(state))) handleAction(event.detail, null, null);
+});
+
+let refreshSerial = 0;
+async function refreshState(announce) {
+  const before = state.data, serial = ++refreshSerial;
+  try {
+    const fresh = await bridge.state();
+    if (serial !== refreshSerial || state.data !== before) return;
+    state.data = fresh;
+    render();
+    if (announce) toast("已刷新系统环境");
+  } catch (error) { toast(error.message, true); }
+}
+window.addEventListener("envbox-state-changed", () => { if (state.data) refreshState(false); });
 
 function refreshList() {
   const list = document.querySelector("[data-list]");
@@ -650,6 +712,8 @@ function isPersistence(action) {
 async function run(action, payload) {
   if (state.busy) return null;
   state.busy = true;
+  syncSheetControls();
+  syncMenu();
   document.body.style.cursor = "progress";
   try {
     const result = await bridge.dispatch(action, payload || null);
@@ -660,7 +724,7 @@ async function run(action, payload) {
     if (!state.data.profiles.some(function (p) { return p.id === state.selected; })) {
       const active = state.data.profiles.find(function (p) { return p.active; });
       state.selected = active ? active.id : (state.data.profiles[0] ? state.data.profiles[0].id : "");
-      if (!state.selected) state.view = "system";
+      if (!state.selected && state.view === "profiles") state.view = "system";
     }
     return result;
   } catch (error) {
@@ -731,7 +795,7 @@ async function copyValue(text, sensitive, message) {
     area.value = text;
     document.body.appendChild(area);
     area.select();
-    try { document.execCommand("copy"); toast("已复制"); } catch (inner) { toast("复制失败", true); }
+    try { if (!document.execCommand("copy")) throw new Error(); toast(message || "已复制"); } catch (inner) { toast("复制失败", true); }
     area.remove();
   }
 }
@@ -778,9 +842,15 @@ function nextTint() {
 
 async function persistSheet() {
   const sheet = state.sheet;
-  if (!sheet) return;
+  if (!sheet || state.busy || savingSheet) return;
   if (sheet.kind === "profile") { await persistProfileSheet(sheet); return; }
   await persistVariableSheet(sheet);
+}
+
+async function saveFromSheet(sheet, profile) {
+  savingSheet = sheet;
+  try { return await run('save-profile', {profile}); }
+  finally { savingSheet = null; syncSheetControls(); }
 }
 
 // Persists before closing: a rejected name (empty, duplicate) leaves the sheet
@@ -818,8 +888,8 @@ async function persistProfileSheet(sheet) {
   sheet.draft.name = name;
   sheet.draft.note = note;
 
-  const result = await run("save-profile", { profile: request });
-  if (!result || result.ok === false) return;
+  const result = await saveFromSheet(sheet, request);
+  if (!result || result.ok === false || state.sheet !== sheet) return;
   state.sheet = null;
   state.query = "";
   state.filter = "all";
@@ -886,8 +956,8 @@ async function persistVariableSheet(sheet) {
   }
 
   sheet.draft = { id: sheet.draft.id, key: key, value: value, note: note, enabled: enabled, secret: secret };
-  const result = await run("save-profile", { profile: next });
-  if (!result || result.ok === false) return;
+  const result = await saveFromSheet(sheet, next);
+  if (!result || result.ok === false || state.sheet !== sheet) return;
   if (state.revealed.has(sheet.draft.id)) state.plain[sheet.draft.id] = value;
   state.sheet = null;
   render();
@@ -897,17 +967,24 @@ async function applyProfile(id) {
   await run("apply", { id: id });
 }
 
-document.addEventListener("click", async function (event) {
+document.addEventListener("click", function (event) {
   const target = event.target.closest("[data-act]");
-  if (!target) return;
-  const act = target.getAttribute("data-act");
+  if (target && !target.disabled) handleAction(target.dataset.act, target, event);
+});
 
-  if (act === "window-minimise" || act === "window-toggle-maximise" || act === "window-close") {
-    if (backendKind !== "http") {
-      toast("演示模式下窗口按钮不可用");
-      return;
-    }
-    await bridge.dispatch(act, null);
+// A delayed host answer must not take over a newer user action, even when
+// that action opened and already dismissed a sheet before the answer arrived.
+let intentSerial = 0;
+async function handleAction(act, target, event) {
+  const intent = ++intentSerial;
+  if (act === "find") { const search = document.querySelector('[data-role="search"]'); if (search) { search.focus(); search.select(); } return; }
+  if (act.startsWith("agent-")) { await performAgentAction(act); return; }
+  if (act === "conceal") {
+    revealEpoch++;
+    state.revealed.clear(); state.plain = Object.create(null); state.revealedSystem.clear(); state.systemReveal = false; render(); return;
+  }
+  if (act === "deactivate") {
+    if (await askConfirm({title:"停用当前配置？", message:"将撤回当前配置已应用的变量。", confirmLabel:"停用"})) await run("deactivate");
     return;
   }
 
@@ -1004,7 +1081,9 @@ document.addEventListener("click", async function (event) {
     }
     const variable = variableById(id);
     try {
-      state.plain[id] = await plainValue(variable);
+      const epoch = revealEpoch, value = await plainValue(variable);
+      if (epoch !== revealEpoch) return;
+      state.plain[id] = value;
       state.revealed.add(id);
     } catch (error) {
       toast(error.message, true);
@@ -1034,7 +1113,7 @@ document.addEventListener("click", async function (event) {
     const key = target.getAttribute("data-key") || "";
     if (state.revealedSystem.has(key)) state.revealedSystem.delete(key);
     else {
-      try { state.revealedSystem.set(key, await systemValue(key)); }
+      try { const epoch = revealEpoch, value = await systemValue(key); if (epoch !== revealEpoch) return; state.revealedSystem.set(key, value); }
       catch (error) { toast(error.message, true); }
     }
     render();
@@ -1042,6 +1121,7 @@ document.addEventListener("click", async function (event) {
   }
 
   if (act === "edit") {
+    const owner = state.selected;
     const variable = variableById(target.getAttribute("data-vid"));
     if (!variable) return;
     let value = variable.value;
@@ -1054,6 +1134,7 @@ document.addEventListener("click", async function (event) {
         return;
       }
     }
+    if (intent !== intentSerial || state.sheet || state.dialog || state.view !== "profiles" || owner !== state.selected || !variableById(variable.id)) return;
     state.sheet = { kind: "variable", index: 1, draft: { id: variable.id, key: variable.key, value: value, note: variable.note, enabled: variable.enabled, secret: variable.secret } };
     render();
     const input = document.getElementById("f-key");
@@ -1075,7 +1156,7 @@ document.addEventListener("click", async function (event) {
   }
 
   if (act === "apply") {
-    await applyProfile(target.getAttribute("data-id"));
+    await applyProfile(target ? target.getAttribute("data-id") : state.selected);
     return;
   }
 
@@ -1098,7 +1179,7 @@ document.addEventListener("click", async function (event) {
 
   if (act === "duplicate-profile") {
     const result = await run("duplicate-profile", { id: target.getAttribute("data-id") });
-    if (result && result.focus) selectProfile(result.focus);
+    if (intent === intentSerial && result?.focus) selectProfile(result.focus);
     return;
   }
 
@@ -1119,7 +1200,7 @@ document.addEventListener("click", async function (event) {
   if (act === "import") {
     // The host owns the file: the page only learns its name and size.
     const picked = await run("import-pick");
-    if (!picked || picked.ok === false || !picked.pick) return;
+    if (intent !== intentSerial || !picked || picked.ok === false || !picked.pick) return;
     const passphrase = await askPassword({
       title: "导入 " + picked.pick.name,
       message: fmtBytes(picked.pick.bytes) + "。输入导出时设置的密码；重名配置会自动改名。",
@@ -1127,19 +1208,14 @@ document.addEventListener("click", async function (event) {
       confirmLabel: "导入"
     });
     if (!passphrase) return;
+    const importIntent = intentSerial;
     const result = await run("import", { passphrase: passphrase });
-    if (result && result.focus) selectProfile(result.focus);
+    if (importIntent === intentSerial && result?.focus) selectProfile(result.focus);
     return;
   }
 
   if (act === "refresh") {
-    try {
-      state.data = await bridge.state();
-      render();
-      toast("已刷新系统环境");
-    } catch (error) {
-      toast(error.message, true);
-    }
+    await refreshState(true);
     return;
   }
 
@@ -1149,8 +1225,11 @@ document.addEventListener("click", async function (event) {
       state.systemReveal = false;
     } else {
       try {
+        const epoch = revealEpoch;
         for (const entry of state.data.system.filter(v => v.sensitive)) {
-          state.revealedSystem.set(entry.key, await systemValue(entry.key));
+          const value = await systemValue(entry.key);
+          if (epoch !== revealEpoch) return;
+          state.revealedSystem.set(entry.key, value);
         }
         state.systemReveal = true;
       } catch (error) { state.revealedSystem.clear(); toast(error.message, true); }
@@ -1170,12 +1249,8 @@ document.addEventListener("click", async function (event) {
   if (act === "update-download") { await run("update-download"); return; }
   if (act === "update-install") { await run("update-install"); return; }
 
-  if (act === "copy-cli-path" || act === "copy-skill-path") {
-    await copyValue(act === "copy-cli-path" ? state.data.cliPath : state.data.skillPath, false);
-    return;
-  }
-
   if (act === "export") {
+    if (!acceptsCommand("export", menuAvailability(state))) return;
     const passphrase = await askPassword({
       title: "导出全部配置",
       message: "导出的 .envbox 文件用这个密码加密，导入时需要同一个密码。密码不会被保存。",
@@ -1186,7 +1261,7 @@ document.addEventListener("click", async function (event) {
     await run("export", { passphrase: passphrase });
     return;
   }
-});
+}
 
 document.addEventListener("input", function (event) {
   const input = event.target;
@@ -1202,6 +1277,7 @@ document.addEventListener("input", function (event) {
 
 document.addEventListener("change", function (event) {
   const select = event.target;
+  if (select?.id === "agent-choice") { selectAgent(select.value); updateAgentSection(); return; }
   if (select && select.id === "f-secret") {
     document.getElementById("f-value").type = select.checked ? "password" : "text";
     return;
@@ -1211,48 +1287,31 @@ document.addEventListener("change", function (event) {
 });
 
 document.addEventListener("keydown", function (event) {
-  if (event.key === "Escape" && state.dialog) {
+  if (hostKind === "win" && settingsChord(event)) {
     event.preventDefault();
-    settleDialog(state.dialog.kind === "password" ? "" : false);
+    if (acceptsCommand("view:settings", menuAvailability(state))) handleAction("view:settings", null, null);
     return;
   }
-  if (event.key === "Enter" && state.dialog) {
-    event.preventDefault();
-    submitDialog();
-    return;
-  }
-  if (event.key === "Enter" && state.sheet && event.target.closest("[data-sheet]")) {
-    event.preventDefault();
-    const save = document.querySelector('[data-act="sheet-save"]');
-    if (save) save.click();
-    return;
-  }
-  if (event.key === "Escape" && state.sheet) {
-    state.sheet = null;
-    render();
+  if (!state.sheet && !state.dialog) return;
+  const action = modalKeyAction(event, event.target.matches?.('input:not([type]),input[type="text"],input[type="password"]'));
+  if (!action) return;
+  event.preventDefault();
+  if (action === "cancel") {
+    intentSerial++;
+    if (state.dialog) settleDialog(state.dialog.kind === "password" ? "" : false);
+    else { state.sheet = null; render(); }
+  } else if (action === "submit") {
+    if (state.dialog) submitDialog();
+    else document.querySelector('[data-act="sheet-save"]:not(:disabled)')?.click();
   }
 });
 
 /* ---------------- boot ---------------- */
 
-function mountTitlebar() {
-  const bar = document.getElementById("titlebar");
-  if (!bar || bar.dataset.mounted) return;
-  bar.dataset.mounted = "1";
-  bar.innerHTML = '<div class="tb-controls" style="--wails-draggable: no-drag">'
-    + '<button class="tb-btn" data-act="window-minimise" title="最小化" aria-label="最小化">' + icon("winMin", 11) + '</button>'
-    + '<button class="tb-btn" data-act="window-toggle-maximise" title="最大化" aria-label="最大化">' + icon("winMax", 11) + '</button>'
-    + '<button class="tb-btn close" data-act="window-close" title="关闭" aria-label="关闭">' + icon("winClose", 11) + '</button>'
-    + '</div>';
-  bar.addEventListener("dblclick", function (event) {
-    if (backendKind !== "http" || event.target.closest(".tb-btn")) return;
-    bridge.dispatch("window-toggle-maximise", null);
-  });
-}
-
 async function start() {
   try {
-    mountTitlebar();
+    // ExecJS menu commands are queued by Wails until the runtime signals ready.
+    if (window.chrome?.webview) await import("/wails/runtime.js");
     backendKind = await bridge.kind();
     const isWebView2 = !!(window.chrome && window.chrome.webview) || location.hostname === "wails.localhost";
     hostKind = params.get("host") || (isWebView2 || backendKind === "http" ? "win" : backendKind === "native" ? "mac" : "demo");

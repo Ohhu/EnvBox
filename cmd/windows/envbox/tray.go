@@ -111,6 +111,9 @@ func (t *tray) run(action string, payload string) {
 			writeStartupLog("托盘操作失败（" + action + "）：" + result.Message)
 		case result.State != nil:
 			t.applyState(result.State)
+			// Send an invalidation, not vault data. Hidden windows must also pick it
+			// up so reopening from the tray cannot leave stale command availability.
+			t.window.ExecJS("window.dispatchEvent(new Event('envbox-state-changed'))")
 		}
 	}()
 }

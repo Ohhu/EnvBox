@@ -58,7 +58,7 @@ struct SystemEnvironmentView: View {
                         tint: EnvBoxTheme.textSecondary(for: scheme),
                         size: 36
                     ) {
-                        Task { await model.refreshSystemEnvironment() }
+                        model.perform(.refresh)
                     }
                     .background(Color.primary.opacity(0.035), in: Circle())
                     .overlay {

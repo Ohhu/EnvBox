@@ -1,5 +1,7 @@
 # EnvBox macOS ↔ Windows 功能对齐审查
 
+> 历史审查快照：下文的 MCP、无 Windows 快捷键等描述不是当前版本说明。新增功能请查[现行桌面与 Agent 兼容矩阵](DESKTOP-COMPATIBILITY.md)；MCP 已移除，使用内置 CLI 与 Skill。
+
 基准：macOS（`Sources/EnvBoxUI`、`Sources/EnvBoxCore`）。对照：Windows（`cmd/windows/envbox`、`internal/windows`、`shared/ui`）。
 方法：先由子代理初查，再对每条结论逐行复核；被复核推翻的判断记在文末「复核修正」，正文只保留成立的部分。证据为 `file:line`。
 

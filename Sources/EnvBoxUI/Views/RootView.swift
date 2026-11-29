@@ -24,13 +24,25 @@ struct RootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .frame(minWidth: 980, minHeight: 640)
-        .overlay(alignment: .top) {
-            WindowDragArea()
-                .frame(height: 28)
-                .padding(.leading, 78)
-                .accessibilityHidden(true)
+        .focusedSceneValue(\.envBoxMainModel, model)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                MainCommandButton(command: .newProfile, model: model)
+                MainCommandButton(command: .refresh, model: model)
+                MainCommandButton(command: .applySelected, model: model)
+            }
         }
-        .background(WindowConfigurator())
+        .confirmationDialog(
+            model.pendingDeletion?.title ?? "确认删除？",
+            isPresented: Binding(get: { model.pendingDeletion != nil }, set: { if !$0 { model.pendingDeletion = nil } }),
+            titleVisibility: .visible,
+            presenting: model.pendingDeletion
+        ) { request in
+            Button(request.buttonTitle, role: .destructive) { request.confirm(in: model) }
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text(request.message(activeProfileID: model.activeProfileID))
+        }
         .sheet(item: $model.sheet) { route in
             sheetView(route)
                 .environment(model)
@@ -90,20 +102,4 @@ struct RootView: View {
             FirstApplySheet(profileID: profileID)
         }
     }
-}
-
-private struct WindowConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.styleMask.insert(.fullSizeContentView)
-            window.isMovableByWindowBackground = false
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }

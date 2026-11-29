@@ -183,7 +183,7 @@ struct MenuBarQuickSwitchView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(model.isApplying)
+        .disabled(!model.isVaultUnlocked || model.isApplying || model.hasBlockingPresentation)
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) {
                 hoveredProfileID = hovering ? profile.id : nil

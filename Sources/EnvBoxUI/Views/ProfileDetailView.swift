@@ -10,8 +10,7 @@ struct ProfileDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Namespace private var filterNamespace
-    @State private var variableToDelete: EnvVariable?
-    @State private var showDeleteProfile = false
+
 
     var body: some View {
         Group {
@@ -45,39 +44,7 @@ struct ProfileDetailView: View {
             .padding(.bottom, 34)
         }
         .scrollIndicators(.hidden)
-        .confirmationDialog(
-            "删除变量？",
-            isPresented: Binding(
-                get: { variableToDelete != nil },
-                set: { if !$0 { variableToDelete = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: variableToDelete
-        ) { variable in
-            Button("删除 \(variable.key)", role: .destructive) {
-                variableToDelete = nil
-                model.deleteVariable(variable.id, profileID: profile.id)
-            }
-            Button("取消", role: .cancel) { variableToDelete = nil }
-        } message: { variable in
-            Text("“\(variable.key)”及其值将从此配置中移除。")
-        }
-        .confirmationDialog(
-            "删除配置？",
-            isPresented: $showDeleteProfile,
-            titleVisibility: .visible
-        ) {
-            Button("删除“\(profile.name)”", role: .destructive) {
-                Task { await model.deleteProfile(profile.id) }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(
-                model.isActive(profileID: profile.id)
-                    ? "该配置当前已启用。EnvBox 会先清理它写入的环境变量，再永久删除配置。"
-                    : "该配置将被永久删除，此操作无法撤销。"
-            )
-        }
+
     }
 
     private func header(for profile: EnvProfile) -> some View {
@@ -133,7 +100,9 @@ struct ProfileDetailView: View {
                             Button("停用当前配置") { model.requestDeactivate() }
                         }
                         Divider()
-                        Button("删除配置…", role: .destructive) { showDeleteProfile = true }
+                        Button("删除配置…", role: .destructive) {
+                            model.pendingDeletion = .profile(id: profile.id, name: profile.name)
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 13, weight: .semibold))
@@ -170,16 +139,16 @@ struct ProfileDetailView: View {
             }
         } else if model.isActive(profileID: profile.id), !model.activeProfileNeedsApply {
             Button {
-                model.reapplyActiveProfile()
+                model.perform(.applySelected)
             } label: {
                 Label("重新应用", systemImage: "arrow.clockwise")
             }
             .buttonStyle(EnvBoxSecondaryButtonStyle())
-            .disabled(model.isApplying || !model.isVaultUnlocked)
+            .disabled(!model.canPerform(.applySelected))
             .help("重新写入系统环境")
         } else {
             Button {
-                model.requestApply(profile.id)
+                model.perform(.applySelected)
             } label: {
                 if model.isActive(profileID: profile.id) {
                     Label("应用更改", systemImage: "arrow.up.circle.fill")
@@ -188,7 +157,7 @@ struct ProfileDetailView: View {
                 }
             }
             .buttonStyle(EnvBoxPrimaryButtonStyle())
-            .disabled(model.isApplying || !model.isVaultUnlocked)
+            .disabled(!model.canPerform(.applySelected))
             .help("写入系统环境")
         }
     }
@@ -225,7 +194,7 @@ struct ProfileDetailView: View {
                 message: "编辑只会更新加密配置库。点击“应用更改”后，新打开的终端和 App 才会使用最新值。",
                 tint: EnvBoxTheme.amber,
                 actionTitle: "应用更改",
-                action: { model.requestApply(profile.id) }
+                action: { model.perform(.applySelected) }
             )
         }
 
@@ -329,7 +298,9 @@ struct ProfileDetailView: View {
                             variable: variable,
                             profileID: profile.id,
                             onEdit: { model.presentVariableEditor(profileID: profile.id, variable: variable) },
-                            onDeleteRequest: { variableToDelete = variable }
+                            onDeleteRequest: {
+                                model.pendingDeletion = .variable(id: variable.id, key: variable.key, profileID: profile.id)
+                            }
                         )
                         if index < visibleVariables.count - 1 {
                             PanelDivider().padding(.leading, 16)

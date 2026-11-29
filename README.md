@@ -93,7 +93,9 @@ fi
 
 Windows 可用 `envbox help` 查看命令，或用 `envbox update install --help` 查看某个操作；查看帮助不会启动安装。`envbox update settings` 不带参数时只读。帮助和结果写入 stdout，错误写入 stderr；用法错误返回 2，运行失败返回 1，`exec` 透传子程序退出码。
 
-标为敏感的变量仍在加密配置库中，不发布到注册表、launchd 或 Shell 激活文件。程序每次从库中读取当前激活配置，不依赖 Shell 集成。设置页列出 CLI 和 [EnvBox skill](skills/envbox/SKILL.md) 的路径；将 `envbox` 技能目录导入所用客户端的 skills 目录即可。无需配置 MCP 服务器。
+标为敏感的变量仍在加密配置库中，不发布到注册表、launchd 或 Shell 激活文件。程序每次从库中读取当前激活配置，不依赖 Shell 集成。
+
+**连接 Agent：** macOS 打开「EnvBox → 设置 → Agent 接入」，Windows 打开「工具 → 设置 → CLI 与 Skill」。选择 Claude Code、Codex 或 Cursor，核对用户目录后点击安装，再开启新的 Agent 会话。其他客户端或自定义目录可直接复制安装提示词。安装只复制[内置技能](skills/envbox/SKILL.md)和本机 CLI 路径，不覆盖已有技能，也不需要 MCP。菜单、快捷键和各客户端路径见[桌面交互兼容矩阵](docs/DESKTOP-COMPATIBILITY.md)。
 
 例如，让支持 `--password-stdin` 的客户端直接使用密码：
 

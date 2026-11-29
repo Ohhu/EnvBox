@@ -128,6 +128,7 @@ export class DemoBackend {
   constructor() {
     this.data = demoState();
     this.kind = "demo";
+    this.agentSetup = {ready:true, targets:[["claude", "Claude Code", ".claude"], ["codex", "Codex", ".agents"], ["cursor", "Cursor", ".cursor"]].map(([id,label,dir]) => ({id,label,status:"absent",destination:["C:","Users","dev",dir,"skills","envbox"].join("\\")}))};
   }
 
   async state() {
@@ -138,6 +139,14 @@ export class DemoBackend {
   }
 
   async dispatch(action, payload) {
+    if (action === "agent-status" || action === "install-agent-skill") {
+      if (action === "install-agent-skill") {
+        const target = this.agentSetup.targets.find(a => a.id === payload?.agent);
+        if (!target) return {ok:false, message:"未知 Agent"};
+        target.status = "installed";
+      }
+      return {ok:true, agentSetup:structuredClone(this.agentSetup), message:action === "agent-status" ? "演示目录，不会写入磁盘。" : "已模拟安装，未写入磁盘。"};
+    }
     const data = this.data;
     const profile = payload && payload.id ? data.profiles.find(function (p) { return p.id === payload.id; }) : null;
     let message = "已保存";

@@ -9,10 +9,11 @@ final class ClipboardService {
 
     private init() {}
 
-    func copy(_ value: String, clearAfter seconds: TimeInterval?, concealed: Bool = false) {
+    @discardableResult
+    func copy(_ value: String, clearAfter seconds: TimeInterval?, concealed: Bool = false) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
+        guard pasteboard.setString(value, forType: .string) else { return false }
         if concealed {
             // Well-behaved clipboard managers skip the ConcealedType marker instead of persisting secrets.
             pasteboard.setData(
@@ -23,7 +24,7 @@ final class ClipboardService {
         let changeCount = pasteboard.changeCount
 
         clearTask?.cancel()
-        guard let seconds else { return }
+        guard let seconds else { return true }
 
         clearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -34,6 +35,7 @@ final class ClipboardService {
             }
             self?.clearTask = nil
         }
+        return true
     }
 
 }

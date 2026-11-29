@@ -4,42 +4,38 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var scheme
 
+    private enum Pane { case general, agents, shell, security, about }
+    @State private var pane: Pane = .general
+
     var body: some View {
-        ZStack {
-            EnvBoxBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    header
-                    generalSection
-                        .disabled(!model.isVaultUnlocked)
-                    cliSection
-                    shellSection
-                    securitySection
-                    aboutSection
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 30)
-            }
-            .scrollIndicators(.hidden)
+        TabView(selection: $pane) {
+            page { generalSection.disabled(!model.isVaultUnlocked) }
+                .tabItem { Label("通用", systemImage: "slider.horizontal.3") }.tag(Pane.general)
+            page { AgentAccessView() }
+                .tabItem { Label("Agent 接入", systemImage: "puzzlepiece.extension") }.tag(Pane.agents)
+            page { shellSection }
+                .tabItem { Label("Shell", systemImage: "terminal") }.tag(Pane.shell)
+            page { securitySection }
+                .tabItem { Label("安全", systemImage: "lock.shield") }.tag(Pane.security)
+            page { aboutSection }
+                .tabItem { Label("关于", systemImage: "info.circle") }.tag(Pane.about)
         }
-        .frame(width: 620, height: 720)
-        .task { await model.refreshShellStatus() }
+        .frame(width: 620, height: 550)
+        .task(id: pane) {
+            if pane == .shell { await model.refreshShellStatus() }
+        }
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            BrandMark(size: 42)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("设置")
-                    .font(.system(size: 23, weight: .bold, design: .rounded))
-                Text("EnvBox \(model.appVersion) · 本机环境配置管理器")
-                    .font(.system(size: 11))
-                    .foregroundStyle(EnvBoxTheme.textSecondary(for: scheme))
-            }
-            Spacer()
+    private func page<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
         }
+        .background(EnvBoxBackground())
     }
 
     private var generalSection: some View {
@@ -109,17 +105,6 @@ struct SettingsView: View {
                     set: { model.setAutoClearSensitiveClipboard($0) }
                 )
             )
-        }
-    }
-
-    private var cliSection: some View {
-        SettingsCard(title: "CLI 与 Skill", icon: "terminal") {
-            VStack(alignment: .leading, spacing: 8) {
-                pathRow(label: "命令行", path: model.cliPath)
-                pathRow(label: "Skill", path: model.skillPath)
-            }
-            .textSelection(.enabled)
-            .padding(14)
         }
     }
 
@@ -220,9 +205,13 @@ struct SettingsView: View {
                         .buttonStyle(EnvBoxSecondaryButtonStyle())
                     Button("立即隐藏敏感值") { model.hideAllSensitiveValues() }
                         .buttonStyle(EnvBoxSecondaryButtonStyle())
-                    Button("导出全部配置…") { model.presentExportAll() }
+                    Button("导出全部配置…") {
+                        guard model.canPerform(.exportAll), !model.hasNativeModal else { return }
+                        openWindow(id: "main")
+                        model.perform(.exportAll)
+                    }
                         .buttonStyle(EnvBoxSecondaryButtonStyle())
-                        .disabled(!model.isVaultUnlocked || model.payload.profiles.isEmpty)
+                        .disabled(!model.canPerform(.exportAll))
                 }
 
                 if !model.isVaultUnlocked {

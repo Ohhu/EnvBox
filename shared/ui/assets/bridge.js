@@ -84,6 +84,7 @@ async function resolveBackend() {
     await httpState();
     backend = { kind: "http", state: httpState, dispatch: httpDispatch };
   } catch (error) {
+    if (window.chrome?.webview || location.hostname === "wails.localhost") throw error;
     // Plain browser preview without a running Wails host.
     backend = new DemoBackend();
   }
