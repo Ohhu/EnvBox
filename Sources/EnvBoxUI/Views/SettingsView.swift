@@ -105,6 +105,12 @@ struct SettingsView: View {
                     set: { model.setAutoClearSensitiveClipboard($0) }
                 )
             )
+            if model.payload.settings.hasAcknowledgedRestartHint || model.payload.settings.hasDismissedShellHint {
+                SettingsRowDivider()
+                Button("恢复已隐藏的使用提示") { model.restoreUsageHints() }
+                    .buttonStyle(.link)
+                    .padding(14)
+            }
         }
     }
 

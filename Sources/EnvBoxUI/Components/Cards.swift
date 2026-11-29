@@ -45,6 +45,7 @@ struct InfoBanner: View {
     var actionTitle: String? = nil
     var isWorking = false
     var action: (() -> Void)? = nil
+    var onDismissHint: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
 
@@ -64,6 +65,14 @@ struct InfoBanner: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
+            if let onDismissHint {
+                Button("不再提示", action: onDismissHint)
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isWorking)
+                    .help("隐藏此提示，可在通用设置中恢复")
+            }
             if let actionTitle, let action {
                 Button(action: action) {
                     if isWorking {

@@ -58,6 +58,26 @@ public actor ProfileActivationService {
         return value // strip only launchctl's own newline, not a value's whitespace
     }
 
+    /// Revocation is best-effort across independent publication targets, but is a hard gate
+    /// before any new publication. The caller retains ownership of all keys on a partial failure.
+    private func revoke(_ keys: [String], before deadline: TimeInterval) async throws {
+        var failures: [String] = []
+        do { try await shellIntegration.removeActivationScript() }
+        catch { failures.append(error.localizedDescription) }
+
+        var failedKeys: [String] = []
+        for key in keys {
+            do { try await change(key, to: nil, before: deadline) }
+            catch { failedKeys.append(key) }
+        }
+        if let first = failedKeys.first {
+            failures.append("launchd 有 \(failedKeys.count) 个旧变量未能撤回（首项：\(first)）")
+        }
+        if !failures.isEmpty {
+            throw EnvBoxError.activationFailed(failures.joined(separator: "；") + "；请修复后重试")
+        }
+    }
+
     public func activate(profile: EnvProfile, previousAppliedKeys: [String], writeShellActivation: Bool = true) async throws -> ActivationReport {
         let normalized = profile.normalized
         try EnvBoxValidation.validate(profile: profile)
@@ -65,11 +85,10 @@ public actor ProfileActivationService {
         let enabled = normalized.publicVariables.sorted { $0.trimmedKey < $1.trimmedKey }
         let keys = enabled.map(\.trimmedKey)
         let stale = Set(previousAppliedKeys).subtracting(keys).sorted()
-        try await shellIntegration.removeActivationScript()
         let deadline = ProcessInfo.processInfo.systemUptime + 60
+        try await revoke(stale, before: deadline)
         var changed: [(key: String, previous: String?)] = []
         do {
-            for key in stale { try await change(key, to: nil, before: deadline) }
             for variable in enabled {
                 let key = variable.trimmedKey
                 let previous = try await previousValue(key, before: deadline)
@@ -94,8 +113,6 @@ public actor ProfileActivationService {
 
     public func deactivate(keys: [String]) async throws {
         for key in keys { try EnvBoxValidation.validateKey(key) }
-        try await shellIntegration.removeActivationScript()
-        let deadline = ProcessInfo.processInfo.systemUptime + 30
-        for key in Set(keys).sorted() { try await change(key, to: nil, before: deadline) }
+        try await revoke(Set(keys).sorted(), before: ProcessInfo.processInfo.systemUptime + 30)
     }
 }

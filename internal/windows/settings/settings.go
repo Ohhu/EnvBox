@@ -43,7 +43,8 @@ type Update struct {
 
 // Settings is the whole document.
 type Settings struct {
-	Update Update `json:"update"`
+	Update          Update `json:"update"`
+	HideRestartHint bool   `json:"hideRestartHint,omitempty"`
 }
 
 // Default returns the shipped defaults: check daily, never install silently.

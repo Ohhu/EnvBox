@@ -35,7 +35,7 @@ public final class EnvBoxApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model = Self.model, model.isVaultUnlocked, model.hasUnsavedChanges else {
+        guard let model = Self.model, model.isVaultUnlocked, model.hasPendingWork else {
             return .terminateNow
         }
 

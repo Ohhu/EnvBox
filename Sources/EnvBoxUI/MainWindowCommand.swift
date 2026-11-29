@@ -113,8 +113,10 @@ enum DeletionRequest {
             return id == activeProfileID
                 ? "该配置当前已启用。EnvBox 会先清理它写入的环境变量，再永久删除配置。"
                 : "配置文件与变量将被永久删除。"
-        case .variable(_, let key, _):
-            return "“\(key)”及其值将从此配置中移除。"
+        case .variable(_, let key, let profileID):
+            return profileID == activeProfileID
+                ? "“\(key)”及其值将从配置中删除。如果此前已写入本机，也会一并撤回。"
+                : "“\(key)”及其值将从此配置中删除，不影响当前环境。"
         }
     }
 

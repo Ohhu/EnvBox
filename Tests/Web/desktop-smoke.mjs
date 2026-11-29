@@ -36,7 +36,7 @@ test('desktop settings, menu guards, deferred refresh and tray state', {timeout:
       finish(); await (await response).finished(); await page.waitForLoadState('networkidle');
     }};
   }
-  let hold, release, flags, copied;
+  let hold, release, flags, copied, rejectNextSave = false, reveals = 0;
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/api/state', async route => {
     if (hold) { hold(); hold = null; await new Promise(r => {release=r;}); }
@@ -47,6 +47,11 @@ test('desktop settings, menu guards, deferred refresh and tray state', {timeout:
     const gate = gates.get(action);
     if (gate) {gates.delete(action); gate.started(); await gate.pending;}
     if (action==='menu-state') {flags=args; return route.fulfill({json:{ok:true}});}
+    if (action==='reveal') reveals++;
+    if (action==='save-profile' && rejectNextSave) {
+      rejectNextSave = false;
+      return route.fulfill({json:{ok:false,message:'测试：写入失败'}});
+    }
     if (action==='copy') {copied=args.value; return route.fulfill({json:{ok:true}});}
     return route.fulfill({json:await demo.dispatch(action,args)});
   });
@@ -71,6 +76,54 @@ test('desktop settings, menu guards, deferred refresh and tray state', {timeout:
   await cancel.dispatchEvent('keydown',{key:'Enter',isComposing:true});await cancel.waitFor();
   await page.keyboard.press('Enter');await cancel.waitFor({state:'detached'});
   assert.equal(demo.data.profiles.length,3);
+
+  // Copy a name without revealing its secret, including in the read-only system view.
+  for (const view of ['system','profile']) {
+    if (view === 'system') await act('view:system').first().click();
+    else await page.locator('[data-act="select"][data-id="p1"]').click();
+    assert.equal(await act('copy-value').count(),0);
+    if (view === 'system') assert.equal(await act('delete-variable').count(),0);
+    const done = page.waitForResponse(r => r.url().endsWith('/api/dispatch') && r.request().postDataJSON().action === 'copy');
+    await page.locator('[data-act="copy-key"][data-key="DATABASE_URL"]').click(); await done;
+    assert.equal(copied,'DATABASE_URL'); assert.equal(reveals,0);
+  }
+
+  await act('dismiss-restart-hint').click(); await act('dismiss-restart-hint').waitFor({state:'detached'});
+  await page.reload(); await page.locator('[data-act="select"][data-id="p1"]').click();
+  assert.equal(await act('dismiss-restart-hint').count(),0);
+  await act('view:settings').click(); await act('restore-restart-hint').click();
+  await act('restore-restart-hint').waitFor({state:'detached'});
+  await page.locator('[data-act="select"][data-id="p1"]').click(); await act('dismiss-restart-hint').waitFor();
+
+  // An active edit must take effect on save; deleting must require explicit confirmation.
+  await act('add-variable').click(); await page.locator('#f-key').fill('EXAMPLE_TOKEN');
+  assert.equal(await page.locator('#f-secret').isChecked(),true);
+  await page.locator('#f-key').fill('EXAMPLE_REGION');
+  assert.equal(await page.locator('#f-secret').isChecked(),false);
+  await page.locator('#f-value').fill('east'); await act('sheet-save').click();
+  const remove = page.getByRole('button',{name:'删除 EXAMPLE_REGION',exact:true}); await remove.waitFor();
+  assert.ok(demo.data.appliedKeys.includes('EXAMPLE_REGION'));
+  await remove.click(); assert.equal(await act('dialog-cancel').evaluate(el=>el===document.activeElement),true);
+  await page.keyboard.press('Escape'); assert.ok(demo.data.appliedKeys.includes('EXAMPLE_REGION'));
+  await remove.click(); await act('dialog-confirm').click(); await remove.waitFor({state:'detached'});
+  assert.equal(demo.data.appliedKeys.includes('EXAMPLE_REGION'),false);
+  assert.ok(demo.data.system.some(v=>v.key==='EDITOR'),'leave unmanaged entries alone');
+
+  rejectNextSave = true;
+  const toggle = page.locator('[data-act="toggle"][data-vid="v1"]');
+  await toggle.click(); await page.getByText('测试：写入失败',{exact:true}).waitFor();
+  assert.equal(await toggle.getAttribute('aria-checked'),'true','a rejected toggle must not change the displayed value');
+
+  const publishing = delayAction('save-profile');
+  await toggle.click(); await publishing.ready;
+  await page.locator('[data-act="select"][data-id="p2"]').click();
+  assert.equal(await act('apply').isDisabled(),true,'applying another profile must be visibly unavailable during a write');
+  await publishing.deliver();
+  assert.equal(demo.data.activeId,'p1'); assert.equal(await act('apply').isEnabled(),true);
+  await act('apply').click(); await page.getByRole('button',{name:'重新应用',exact:true}).waitFor();
+  assert.equal(demo.data.activeId,'p2');
+  await page.locator('[data-act="select"][data-id="p1"]').click();
+
   // Editing a secret may require a round trip. A newer draft owns the sheet.
   const revealing = delayAction('reveal');
   await page.locator('[data-act="edit"][data-vid="v2"]').press('Enter'); await revealing.ready;

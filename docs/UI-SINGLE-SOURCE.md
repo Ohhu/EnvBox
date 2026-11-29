@@ -77,12 +77,11 @@ Windows 使用系统标题栏和窗口原生菜单，网页布局直接从内容
 | --- | --- |
 | 点眼睛 | `reveal {id}`，结果缓存进 `state.plain`，这一行才显示明文 |
 | 复制变量名 | `copy {value, sensitive:false}`，交出去的是 `key` 本身，不碰明文 |
-| 复制值 | `copy {value, sensitive}`，由宿主写剪贴板 |
+| 删除配置中的变量 | 只按变量名确认；删除当前启用配置中的变量后自动撤回已写入的旧项 |
 | 编辑 | 打开抽屉前先 `reveal`，输入框里是明文而不是圆点 |
 | 保存 | 明文原样回传；万一回传的仍是掩码，宿主按「未修改」处理 |
 
-行内两个复制按钮与 macOS 一致：`tag` 复制变量名（多数场景要的是把变量名贴进命令，而不是吐出一个密钥），
-`copy` 复制值。系统环境的行同样有这两个动作，敏感行还各自带一个显示/隐藏，而不是只有页头的总开关。
+两个宿主均用 `copy` 图标复制变量名，不再提供复制值的行内快捷按钮。配置行提供编辑和删除；系统环境行只读，没有删除入口。敏感行仍可单独显示或隐藏。
 
 复制必须走宿主，不能只靠 `navigator.clipboard`：macOS 要打 `org.nspasteboard.ConcealedType`，
 Windows 要打 `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` /

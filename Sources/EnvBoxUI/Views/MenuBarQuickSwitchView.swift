@@ -130,7 +130,7 @@ struct MenuBarQuickSwitchView: View {
         let isActive = model.isActive(profileID: profile.id)
         let isPending = isActive && model.activeProfileNeedsApply
         let isHovering = hoveredProfileID == profile.id
-        let isApplyingThis = model.applyingProfileID == profile.id
+        let isApplyingThis = model.applyingProfileID == profile.id || (isActive && model.isSyncingActiveProfile)
 
         return Button {
             Task { await model.quickSwitch(profile.id) }

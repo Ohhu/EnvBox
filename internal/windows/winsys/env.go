@@ -172,9 +172,55 @@ func NewConfigurableEnvStore() *EnvStore {
 
 // ApplyReport describes what Apply changed.
 type ApplyReport struct {
-	Applied  []string
-	Stale    []string
-	Warnings []string
+	Applied   []string
+	Stale     []string
+	Warnings  []string
+	untracked []untrackedWrite // in-memory undo only; never serialize registry values
+}
+
+type untrackedWrite struct{ written, prior EnvEntry }
+
+// RollbackUntracked compensates only successful writes that the last durable vault did not own.
+// Restore a pre-existing value (including its raw registry type), never delete it by name alone.
+func (s *EnvStore) RollbackUntracked(report ApplyReport) error {
+	if len(report.untracked) == 0 {
+		return nil
+	}
+	key, err := openKey(syscall.HKEY_CURRENT_USER, s.path(), KeyQueryValue|KeySetValue)
+	if errors.Is(err, ErrorFileNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	return rollbackUntracked(key, report.untracked)
+}
+
+func rollbackUntracked(key interface {
+	registryWriter
+	QueryString(string) (uint32, string, error)
+}, writes []untrackedWrite) error {
+	var failures []error
+	for _, write := range writes {
+		name := write.written.Name
+		typ, value, err := key.QueryString(name)
+		switch {
+		case errors.Is(err, ErrorFileNotFound):
+			continue
+		case err != nil: // report the failure below; do not overwrite a value we could not verify
+		case typ != write.written.Type || value != write.written.Value:
+			continue // another writer owns it now
+		case write.prior.Name != "":
+			err = key.SetString(name, write.prior.Value, write.prior.Type)
+		default:
+			err = key.DeleteValue(name)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("恢复 %s 失败：%w", name, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // Apply writes the profile's enabled public variables and removes keys that the
@@ -206,6 +252,10 @@ func (s *EnvStore) Apply(profile model.EnvProfile, previouslyApplied []string) (
 
 func applyVariables(key registryWriter, existing []EnvEntry, profile model.EnvProfile, previous []string) (ApplyReport, error) {
 	var report ApplyReport
+	owned := make(map[string]bool, len(previous))
+	for _, name := range previous {
+		owned[strings.ToUpper(name)] = true
+	}
 	public := profile.PublicVariables()
 	sort.Slice(public, func(i, j int) bool {
 		return strings.ToUpper(public[i].TrimmedKey()) < strings.ToUpper(public[j].TrimmedKey())
@@ -242,6 +292,9 @@ func applyVariables(key registryWriter, existing []EnvEntry, profile model.EnvPr
 			return report, err
 		}
 		report.Applied = append(report.Applied, name)
+		if !owned[strings.ToUpper(name)] {
+			report.untracked = append(report.untracked, untrackedWrite{written: EnvEntry{Name: name, Value: v.Value, Type: typ}, prior: entry})
+		}
 	}
 	sort.Strings(report.Applied)
 	return report, nil

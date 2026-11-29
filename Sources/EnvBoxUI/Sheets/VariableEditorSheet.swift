@@ -234,7 +234,7 @@ struct VariableEditorSheet: View {
 
     private var footer: some View {
         HStack(spacing: 9) {
-            Text("值会加密保存在本机配置库中")
+            Text(model.isActive(profileID: profileID) ? "加密保存，普通变量自动同步" : "仅加密保存，不切换当前配置")
                 .font(.system(size: 9.5))
                 .foregroundStyle(EnvBoxTheme.textSecondary(for: scheme))
             Spacer()
@@ -300,6 +300,7 @@ struct VariableEditorSheet: View {
                 value = ""
                 note = ""
                 isSecret = false
+                isValueRevealed = false
                 secretWasEditedManually = false
                 focusedField = .key
                 model.showToast("变量已添加，可继续输入", style: .success)

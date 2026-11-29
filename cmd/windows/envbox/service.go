@@ -55,9 +55,8 @@ type App struct {
 // envStore is the slice of the user environment the service needs. Keeping it
 // behind an interface lets tests exercise apply/delete without writing HKCU.
 type envStore interface {
+	apply.EnvWriter
 	List() ([]winsys.EnvEntry, error)
-	Apply(profile model.EnvProfile, previouslyApplied []string) (winsys.ApplyReport, error)
-	Remove(names []string) ([]string, error)
 }
 
 // NewApp wires the service.
@@ -118,10 +117,11 @@ type SystemVariable struct {
 
 // SettingsView is the editable settings payload.
 type SettingsView struct {
-	Check          string `json:"check"`
-	SkippedVersion string `json:"skippedVersion"`
-	LastCheckAt    string `json:"lastCheckAt"`
-	LastResult     string `json:"lastResult"`
+	HideRestartHint bool   `json:"hideRestartHint"`
+	Check           string `json:"check"`
+	SkippedVersion  string `json:"skippedVersion"`
+	LastCheckAt     string `json:"lastCheckAt"`
+	LastResult      string `json:"lastResult"`
 }
 
 // UpdateView describes the updater state shown in the UI.
@@ -140,20 +140,21 @@ type UpdateView struct {
 
 // StateView is everything the first render needs.
 type StateView struct {
-	Version     string           `json:"version"`
-	Channel     string           `json:"channel"`
-	Installed   bool             `json:"installed"`
-	Profiles    []ProfileView    `json:"profiles"`
-	ActiveID    string           `json:"activeId"`
-	AppliedKeys []string         `json:"appliedKeys"`
-	System      []SystemVariable `json:"system"`
-	Settings    SettingsView     `json:"settings"`
-	Update      UpdateView       `json:"update"`
-	Shell       shell.Status     `json:"shell"`
-	Autostart   AutostartView    `json:"autostart"`
-	CLIPath     string           `json:"cliPath"`
-	SkillPath   string           `json:"skillPath"`
-	Warning     string           `json:"warning,omitempty"`
+	Version          string           `json:"version"`
+	Channel          string           `json:"channel"`
+	Installed        bool             `json:"installed"`
+	Profiles         []ProfileView    `json:"profiles"`
+	ActiveID         string           `json:"activeId"`
+	ActiveNeedsApply bool             `json:"activeNeedsApply,omitempty"`
+	AppliedKeys      []string         `json:"appliedKeys"`
+	System           []SystemVariable `json:"system"`
+	Settings         SettingsView     `json:"settings"`
+	Update           UpdateView       `json:"update"`
+	Shell            shell.Status     `json:"shell"`
+	Autostart        AutostartView    `json:"autostart"`
+	CLIPath          string           `json:"cliPath"`
+	SkillPath        string           `json:"skillPath"`
+	Warning          string           `json:"warning,omitempty"`
 }
 
 // AutostartView reports the startup entry.
@@ -167,6 +168,7 @@ type Payload struct {
 	AgentSetup *agentskill.Setup `json:"agentSetup,omitempty"`
 	OK         bool              `json:"ok"`
 	Message    string            `json:"message,omitempty"`
+	Warning    bool              `json:"warning,omitempty"`
 	// Value carries one plaintext answer (reveal) to a caller that asked for it
 	// by id, so /api/state can keep secrets masked.
 	Value string     `json:"value,omitempty"`
@@ -211,6 +213,9 @@ func (a *App) stateLocked() (*StateView, error) {
 	}
 	if payload.ActiveProfileID != nil {
 		state.ActiveID = *payload.ActiveProfileID
+	}
+	if active := payload.ActiveProfile(); active != nil {
+		state.ActiveNeedsApply = payload.AppliedFingerprint == nil || *payload.AppliedFingerprint != active.Fingerprint()
 	}
 	for _, profile := range payload.Profiles {
 		state.Profiles = append(state.Profiles, toProfileView(profile, profile.ID == state.ActiveID))
@@ -272,10 +277,10 @@ func (a *App) withdrawRetiredKeys(store *vault.Store) error {
 	if len(retired) == 0 {
 		return nil
 	}
-	if err := a.shell.RemoveActivation(); err != nil {
-		return err
-	}
-	if _, err := a.env.Remove(retired); err != nil {
+	// A locked snapshot must not prevent revoking an owned registry value (or vice versa).
+	snapshotErr := a.shell.RemoveActivation()
+	_, envErr := a.env.Remove(retired)
+	if err := errors.Join(snapshotErr, envErr); err != nil {
 		return err
 	}
 	if broadcast := winsys.Broadcaster(); broadcast != nil {
@@ -470,9 +475,12 @@ func (a *App) applyProfile(raw string) (*Payload, error) {
 	}
 	report, err := service.Activate(request.ID)
 	if err != nil {
-		return a.fail(err)
+		// A failed switch can invalidate the old profile's fingerprint. Refresh the
+		// UI even on failure, rather than showing the last successful state until reload.
+		state, _ := a.stateLocked()
+		return &Payload{OK: false, Message: userMessage(err), State: state}, nil
 	}
-	message := fmt.Sprintf("已应用 %s（%d 个变量）；已打开的终端需重新打开才能读到新值", report.Profile, len(report.Applied))
+	message := fmt.Sprintf("已应用 %s（%d 个变量）", report.Profile, len(report.Applied))
 	if len(report.Warnings) > 0 {
 		message += "；" + strings.Join(report.Warnings, "；")
 	}
@@ -503,24 +511,75 @@ func (a *App) saveProfile(raw string) (*Payload, error) {
 	if err := decode(raw, &request); err != nil {
 		return a.fail(err)
 	}
-	payload, err := a.store.Load()
+	// The CLI can switch profiles too. Check ownership and publish under the same
+	// cross-process lock; a save must never switch an inactive profile back on.
+	message := "配置已保存"
+	var warning bool
+	err := a.store.WithWriteLock(func(store *vault.Store) error {
+		payload, err := store.Load()
+		if err != nil {
+			return err
+		}
+		existing := findProfileByID(payload, request.Profile.ID)
+		if request.Profile.ID != "" && (existing == nil || (request.Profile.UpdatedAt != "" && request.Profile.UpdatedAt != existing.UpdatedAt.ISO8601())) {
+			return vault.ErrConflict
+		}
+		profile, err := profileFromEditor(request.Profile, existing)
+		if err != nil {
+			return err
+		}
+		publish := payload.ActiveProfileID != nil && *payload.ActiveProfileID == profile.ID && existing != nil && existing.Fingerprint() != profile.Fingerprint()
+		if publish {
+			payload.AppliedFingerprint = nil // Pending until Activate records the actual published projection.
+		}
+		if existing != nil {
+			*existing = profile
+		} else {
+			payload.Profiles = append(payload.Profiles, profile)
+		}
+		if err := store.Save(payload); err != nil {
+			return err
+		}
+		if publish {
+			service := &apply.Service{Store: store, Env: a.env, Broadcast: winsys.Broadcaster(), Shell: a.shell}
+			report, err := service.Activate(profile.ID)
+			if err != nil {
+				// Even if publication failed, try to withdraw any previously public
+				// entries that are now private or disabled.
+				err = errors.Join(err, a.withdrawRetiredKeys(store))
+				message, warning = "配置已保存，但未能同步到本机。请重试应用："+userMessage(err), true
+			} else if len(report.Warnings) > 0 {
+				message, warning = "配置已同步；"+strings.Join(report.Warnings, "；"), true
+			} else {
+				message = "已保存并同步到本机"
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return a.fail(err)
 	}
+	result, err := a.respondLocked(message)
+	result.Warning = warning
+	return result, err
+}
 
+func profileFromEditor(view ProfileView, existing *model.EnvProfile) (model.EnvProfile, error) {
 	profile := model.EnvProfile{
-		ID:        request.Profile.ID,
-		Name:      request.Profile.Name,
-		Note:      request.Profile.Note,
-		Tint:      request.Profile.Tint,
-		Symbol:    request.Profile.Symbol,
+		ID:        view.ID,
+		Name:      view.Name,
+		Note:      view.Note,
+		Tint:      view.Tint,
+		Symbol:    view.Symbol,
 		UpdatedAt: model.Now(),
 	}
-	if profile.ID == "" {
+	if existing == nil {
 		profile.ID = newID()
 		profile.CreatedAt = model.Now()
+	} else {
+		profile.CreatedAt = existing.CreatedAt
 	}
-	for _, variable := range request.Profile.Variables {
+	for _, variable := range view.Variables {
 		profile.Variables = append(profile.Variables, model.EnvVariable{
 			ID:        choose(variable.ID, newID()),
 			Key:       variable.Key,
@@ -538,7 +597,7 @@ func (a *App) saveProfile(raw string) (*Payload, error) {
 	// The list view masks secret values and the editor posts that object back,
 	// so a masked value means "unchanged", not "overwrite the secret with bullets".
 	previous := make(map[string]string)
-	if existing := findProfileByID(payload, profile.ID); existing != nil {
+	if existing != nil {
 		for _, variable := range existing.Variables {
 			previous[variable.ID] = variable.Value
 		}
@@ -550,33 +609,12 @@ func (a *App) saveProfile(raw string) (*Payload, error) {
 		}
 		original, ok := previous[variable.ID]
 		if !ok {
-			return a.fail(fmt.Errorf("变量 %s 的原值已不可用，请重新输入", variable.Key))
+			return model.EnvProfile{}, fmt.Errorf("变量 %s 的原值已不可用，请重新输入", variable.Key)
 		}
 		variable.Value = original
 	}
 
-	replaced := false
-	for i := range payload.Profiles {
-		if payload.Profiles[i].ID == profile.ID {
-			profile.CreatedAt = payload.Profiles[i].CreatedAt
-			payload.Profiles[i] = profile
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		payload.Profiles = append(payload.Profiles, profile)
-	}
-	if err := a.store.Save(payload); err != nil {
-		return a.fail(err)
-	}
-	if retired, _ := retiredKeys(payload); len(retired) > 0 {
-		if err := a.store.WithWriteLock(a.withdrawRetiredKeys); err != nil {
-			return a.fail(fmt.Errorf("配置已保存，但旧环境未清理，请重新应用：%w", err))
-		}
-		return a.respondLocked("配置已保存，已撤回旧环境项；重新应用可生成普通变量的 Shell 快照")
-	}
-	return a.respondLocked("配置已保存")
+	return profile, nil
 }
 
 func (a *App) deleteProfile(raw string) (*Payload, error) {
@@ -630,13 +668,17 @@ func (a *App) saveSettings(raw string) (*Payload, error) {
 	// Pointer fields distinguish "not provided" from "clear it": a client that
 	// only sends {"check":"off"} must not reset unrelated settings.
 	var request struct {
-		Check          *string `json:"check"`
-		SkippedVersion *string `json:"skippedVersion"`
+		Check           *string `json:"check"`
+		SkippedVersion  *string `json:"skippedVersion"`
+		HideRestartHint *bool   `json:"hideRestartHint"`
 	}
 	if err := decode(raw, &request); err != nil {
 		return a.fail(err)
 	}
 	err := settings.Mutate(func(current *settings.Settings) error {
+		if request.HideRestartHint != nil {
+			current.HideRestartHint = *request.HideRestartHint
+		}
 		if request.Check != nil {
 			current.Update.Check = settings.NormalizeCheck(*request.Check)
 		}
@@ -967,10 +1009,11 @@ func toProfileView(profile model.EnvProfile, active bool) ProfileView {
 
 func settingsView(current settings.Settings) SettingsView {
 	return SettingsView{
-		Check:          string(current.Update.Check),
-		SkippedVersion: current.Update.SkippedVersion,
-		LastCheckAt:    current.Update.LastCheckAt,
-		LastResult:     current.Update.LastResult,
+		HideRestartHint: current.HideRestartHint,
+		Check:           string(current.Update.Check),
+		SkippedVersion:  current.Update.SkippedVersion,
+		LastCheckAt:     current.Update.LastCheckAt,
+		LastResult:      current.Update.LastResult,
 	}
 }
 

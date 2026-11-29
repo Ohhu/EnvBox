@@ -9,6 +9,8 @@ import (
 	"errors"
 	"syscall"
 	"unsafe"
+
+	"github.com/Ohhu/EnvBox/internal/core/model"
 )
 
 // Registry value types EnvBox reads and writes.
@@ -229,7 +231,8 @@ func (k *Key) QueryString(name string) (uint32, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	buf := make([]uint16, 32*1024)
+	// An ASCII value can occupy MaxValueBytes UTF-16 code units, plus SetString's NUL.
+	buf := make([]uint16, model.MaxValueBytes+1)
 	size := uint32(len(buf) * 2)
 	var valueType uint32
 	lstatus, _, _ := procRegQueryValueEx.Call(

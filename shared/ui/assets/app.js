@@ -169,7 +169,7 @@ function saveStateHTML() {
   const title = failed ? "未保存" : "已保存";
   const sub = failed
     ? "上一次改动没有写进配置库"
-    : (state.data.activeId ? applied + " 个普通变量已写入本机" : "尚未应用到本机");
+    : (state.data.activeNeedsApply ? "当前配置有待同步的更改" : state.data.activeId ? applied + " 个普通变量已写入本机" : "尚未应用到本机");
   return '<span class="save-state' + (failed ? " failed" : "") + '" title="' + esc(sub) + '">'
     + '<span class="ico">' + icon(failed ? "x" : "check", 13) + '</span>'
     + '<span><div>' + esc(title) + '</div><div class="sub">' + esc(sub) + '</div></span></span>';
@@ -241,7 +241,7 @@ function profileHTML() {
     + '<button class="btn icon-only" data-act="export-profile" data-id="' + esc(profile.id) + '" title="导出此配置">' + icon("download", 15) + '</button>'
     + '<button class="btn icon-only" data-act="delete-profile" title="删除配置">' + icon("trash", 15) + '</button>'
     + (profile.active
-      ? '<button class="btn" data-act="apply" data-id="' + esc(profile.id) + '">' + icon("refresh", 13) + '重新应用</button>'
+      ? '<button class="btn" data-act="apply" data-id="' + esc(profile.id) + '">' + icon("refresh", 13) + (state.data.activeNeedsApply ? '重试应用' : '重新应用') + '</button>'
       : '<button class="btn primary" data-act="apply" data-id="' + esc(profile.id) + '">' + icon("check", 13) + '应用到本机</button>')
     + '</div></div>';
 
@@ -250,6 +250,11 @@ function profileHTML() {
     + statCard("lock", "rgba(255,184,89,.16)", "#b4761f", String(secrets), "敏感变量")
     + statCard("refresh", "rgba(71,194,230,.16)", "#1a86a8", fmtRelative(profile.updatedAt), "最后修改", true)
     + '</div>';
+
+  if (profile.active && !state.data.activeNeedsApply && state.data.appliedKeys.length && !state.data.settings.hideRestartHint) {
+    html += '<div class="restart-hint">已打开的终端和 App 不会自动更新环境。'
+      + '<button class="btn ghost" data-act="dismiss-restart-hint">不再提示</button></div>';
+  }
 
   html += '<div class="toolbar">' + searchHTML("搜索变量名、值或备注")
     + chipsHTML([{ value: "all", label: "全部" }, { value: "enabled", label: "已启用" }, { value: "disabled", label: "已停用" }, { value: "sensitive", label: "敏感" }])
@@ -296,9 +301,9 @@ function variableRowHTML(variable) {
     + '<div class="vval' + (masked ? " masked" : "") + '">' + esc(shown) + '</div>'
     + '<div class="vacts">'
     + (variable.secret ? '<button class="icon-btn" data-act="reveal" data-vid="' + esc(variable.id) + '" title="' + (masked ? "显示" : "隐藏") + '">' + icon(masked ? "eye" : "eyeOff", 13) + '</button>' : "")
-    + '<button class="icon-btn" data-act="copy-key" data-vid="' + esc(variable.id) + '" title="复制变量名">' + icon("tag", 13) + '</button>'
-    + '<button class="icon-btn" data-act="copy-value" data-vid="' + esc(variable.id) + '" title="复制值">' + icon("copy", 13) + '</button>'
+    + '<button class="icon-btn" data-act="copy-key" data-key="' + esc(variable.key) + '" title="复制变量名">' + icon("copy", 13) + '</button>'
     + '<button class="icon-btn" data-act="edit" data-vid="' + esc(variable.id) + '" title="编辑">' + icon("pencil", 13) + '</button>'
+    + '<button class="icon-btn danger" data-act="delete-variable" data-vid="' + esc(variable.id) + '" title="删除变量…" aria-label="删除 ' + esc(variable.key) + '">' + icon("trash", 13) + '</button>'
     + '</div></div>';
 }
 
@@ -358,8 +363,7 @@ function systemRowsHTML() {
       + '<div><span class="badge' + (variable.applied ? " envbox" : "") + '">' + (variable.applied ? "EnvBox" : "用户") + '</span></div>'
       + '<div class="vacts">'
       + (variable.sensitive ? '<button class="icon-btn" data-act="reveal-system" data-key="' + key + '" title="' + (hidden ? "显示值" : "隐藏值") + '">' + icon(hidden ? "eye" : "eyeOff", 13) + '</button>' : "")
-      + '<button class="icon-btn" data-act="copy-key" data-scope="system" data-key="' + key + '" title="复制变量名">' + icon("tag", 13) + '</button>'
-      + '<button class="icon-btn" data-act="copy-value" data-scope="system" data-key="' + key + '" title="复制值">' + icon("copy", 13) + '</button>'
+      + '<button class="icon-btn" data-act="copy-key" data-key="' + key + '" title="复制变量名">' + icon("copy", 13) + '</button>'
       + '</div>'
       + '</div>';
   }).join("");
@@ -384,6 +388,7 @@ function settingsHTML() {
   html += '<div class="panel"><div class="panel-head"><h3>常规</h3></div>'
     + settingRow("登录时启动 EnvBox", "登录后在系统托盘保持运行。", switchHTML("autostart", data.autostart.enabled))
     + settingRow("自动检查更新", "只访问 GitHub Releases，可随时关闭。", selectHTML("check", settings.check, [["off", "关闭"], ["daily", "每天"], ["weekly", "每周"]]))
+    + (settings.hideRestartHint ? settingRow("使用提示", "已隐藏重开终端的提示。", '<button class="btn" data-act="restore-restart-hint">恢复提示</button>') : '')
     + '</div>';
 
   html += '<div class="panel"><div class="panel-head"><h3>Shell 集成</h3></div>'
@@ -443,13 +448,14 @@ function sheetHTML() {
   const draft = sheet.draft;
   return '<div class="sheet-backdrop" data-act="sheet-backdrop"><div class="sheet" data-sheet="1">'
     + '<div class="sheet-head"><h2>' + (sheet.index < 0 ? "添加变量" : "编辑变量") + '</h2>'
-    + '<p>敏感项保存在加密库，不写入环境变量。</p></div>'
+    + '<p>' + (sheet.profileID === state.data.activeId ? '保存后，已启用的普通变量会自动同步到本机。' : '修改仅保存到此配置，不切换当前环境。') + '敏感项不写入系统环境。</p></div>'
     + '<div class="sheet-body">'
     + fieldHTML("变量名", '<input id="f-key" type="text" value="' + esc(draft.key) + '" placeholder="API_BASE_URL" spellcheck="false" autocomplete="off">')
     + fieldHTML("值", '<input id="f-value" type="' + (draft.secret ? "password" : "text") + '" value="' + esc(draft.value) + '" placeholder="https://…" spellcheck="false" autocomplete="off">')
     + fieldHTML("备注", '<input id="f-note" type="text" value="' + esc(draft.note) + '" placeholder="可选" autocomplete="off">')
     + '<label class="checkrow"><input id="f-enabled" type="checkbox" ' + (draft.enabled ? "checked" : "") + '> 启用这个变量</label>'
     + '<label class="checkrow"><input id="f-secret" type="checkbox" ' + (draft.secret ? "checked" : "") + '> 标记为敏感值</label>'
+    + fieldError("")
     + '</div>'
     + '<div class="sheet-foot"><button class="btn ghost" data-act="close-sheet">取消</button>'
     + '<button class="btn primary" data-act="sheet-save">保存</button></div>'
@@ -605,7 +611,8 @@ function positionSelection() {
 }
 
 let renderedSheet, renderedDialog, savingSheet = null, revealEpoch = 0;
-function syncSheetControls() {
+function syncBusyControls() {
+  for (const control of document.querySelectorAll('[data-act="apply"], [data-act="toggle"], [data-act="delete-variable"]')) control.disabled = state.busy;
   const panel = els.sheet.querySelector('[data-sheet]');
   if (!panel) return;
   const locked = savingSheet === state.sheet;
@@ -633,7 +640,7 @@ function render() {
     renderedSheet = state.sheet; renderedDialog = state.dialog;
   }
   els.root.inert = Boolean(state.sheet || state.dialog);
-  syncSheetControls();
+  syncBusyControls();
   syncMenu();
   if (state.view === "settings" && needsAgentStatus()) performAgentAction("agent-refresh");
 }
@@ -712,14 +719,14 @@ function isPersistence(action) {
 async function run(action, payload) {
   if (state.busy) return null;
   state.busy = true;
-  syncSheetControls();
+  syncBusyControls();
   syncMenu();
   document.body.style.cursor = "progress";
   try {
     const result = await bridge.dispatch(action, payload || null);
     if (isPersistence(action)) state.saveState = (!result || result.ok === false) ? "failed" : "saved";
     if (result && result.state) state.data = result.state;
-    if (result && result.message) toast(result.message, result.ok === false);
+    if (result && result.message) toast(result.message, result.ok === false || result.warning);
     if (!result || result.ok === false) return result;
     if (!state.data.profiles.some(function (p) { return p.id === state.selected; })) {
       const active = state.data.profiles.find(function (p) { return p.active; });
@@ -759,7 +766,7 @@ function plainOf(variable) {
 }
 
 // plainValue resolves a secret to its real text. The host answers "reveal" with
-// one value so /api/state can stay masked. Copy/edit need no retained plaintext.
+// one value so /api/state can stay masked. Editing needs no retained plaintext.
 async function plainValue(variable) {
   if (!variable) throw new Error("变量不存在");
   if (!variable.secret) return variable.value;
@@ -800,28 +807,10 @@ async function copyValue(text, sensitive, message) {
   }
 }
 
-// clipboardSubject returns what a row's copy buttons act on: a profile variable
-// (whose value may still need revealing) or a live system variable.
-function clipboardSubject(target) {
-  if ((target.getAttribute("data-scope") || "") === "system") {
-    const key = target.getAttribute("data-key") || "";
-    const variable = (state.data.system || []).find(function (item) { return item.key === key; });
-    return variable ? { key: variable.key, value: variable.value, sensitive: variable.sensitive } : null;
-  }
-  const variable = variableById(target.getAttribute("data-vid"));
-  return variable ? { key: variable.key, variable: variable, sensitive: variable.secret } : null;
-}
-
 function variableById(id) {
   const profile = currentProfile();
   if (!profile) return null;
   return profile.variables.find(function (v) { return v.id === id; }) || null;
-}
-
-function saveProfile() {
-  const profile = currentProfile();
-  if (!profile) return null;
-  return run("save-profile", { profile: profile });
 }
 
 const TINT_CYCLE = ["ocean", "aurora", "ember", "orchid", "lime", "slate"];
@@ -850,7 +839,7 @@ async function persistSheet() {
 async function saveFromSheet(sheet, profile) {
   savingSheet = sheet;
   try { return await run('save-profile', {profile}); }
-  finally { savingSheet = null; syncSheetControls(); }
+  finally { savingSheet = null; syncBusyControls(); }
 }
 
 // Persists before closing: a rejected name (empty, duplicate) leaves the sheet
@@ -876,9 +865,11 @@ async function persistProfileSheet(sheet) {
     return;
   }
 
-  const profile = currentProfile();
+  const profile = creating ? null : state.data.profiles.find(p => p.id === sheet.draft.id);
+  if (!creating && !profile) { showError("[data-sheet-error]", "此配置已不存在"); return; }
   const request = {
     id: creating ? "" : sheet.draft.id,
+    updatedAt: sheet.baseUpdatedAt,
     name: name,
     note: note,
     tint: creating ? sheet.draft.tint : (profile ? profile.tint : sheet.draft.tint),
@@ -903,8 +894,8 @@ async function persistProfileSheet(sheet) {
 }
 
 async function persistVariableSheet(sheet) {
-  const profile = currentProfile();
-  if (!profile) return;
+  const profile = state.data.profiles.find(p => p.id === sheet.profileID);
+  if (!profile) { showError("[data-sheet-error]", "此配置已不存在"); return; }
   const keyInput = document.getElementById("f-key");
   const valueInput = document.getElementById("f-value");
   const noteInput = document.getElementById("f-note");
@@ -930,7 +921,7 @@ async function persistVariableSheet(sheet) {
 
   // Work on a copy so a rejected save leaves the visible profile untouched.
   const next = {
-    id: profile.id, name: profile.name, note: profile.note,
+    id: profile.id, name: profile.name, note: profile.note, updatedAt: sheet.baseUpdatedAt ?? profile.updatedAt,
     tint: profile.tint, symbol: profile.symbol,
     variables: profile.variables.map(function (variable) { return Object.assign({}, variable); })
   };
@@ -946,7 +937,7 @@ async function persistVariableSheet(sheet) {
     next.variables.push({ id: "", key: key, value: value, note: note, enabled: enabled, secret: secret, masked: false });
   } else {
     const variable = next.variables.find(function (item) { return item.id === sheet.draft.id; });
-    if (!variable) return;
+    if (!variable) { showError("[data-sheet-error]", "此变量已不存在"); return; }
     variable.key = key;
     variable.value = value;
     variable.note = note;
@@ -1048,7 +1039,7 @@ async function handleAction(act, target, event) {
     const profile = currentProfile();
     if (!profile) return;
     state.sheet = {
-      kind: "profile", mode: "edit",
+      kind: "profile", mode: "edit", baseUpdatedAt: profile.updatedAt,
       draft: { id: profile.id, name: profile.name, note: profile.note, tint: profile.tint, symbol: profile.symbol }
     };
     render();
@@ -1064,10 +1055,26 @@ async function handleAction(act, target, event) {
   }
 
   if (act === "toggle") {
+    const profile = currentProfile();
     const variable = variableById(target.getAttribute("data-vid"));
-    if (!variable) return;
-    variable.enabled = !variable.enabled;
-    await saveProfile();
+    if (!variable || state.busy) return;
+    const variables = profile.variables.map(v => v.id === variable.id ? {...v, enabled: !v.enabled} : v);
+    await run("save-profile", {profile: {...profile, variables}});
+    return;
+  }
+
+  if (act === "delete-variable") {
+    const owner = state.selected, id = target.dataset.vid, variable = variableById(id);
+    if (!variable || state.busy) return;
+    const confirmed = await askConfirm({
+      title: "删除「" + variable.key + "」？",
+      message: owner === state.data.activeId ? "将从配置中删除此变量。如果此前已写入本机，也会一并撤回。" : "将从此配置中删除变量及其值，不影响当前环境。",
+      confirmLabel: "删除", danger: true
+    });
+    if (!confirmed || owner !== state.selected || variableById(id)?.key !== variable.key) return;
+    const profile = currentProfile();
+    const result = await run("save-profile", {profile: {...profile, variables: profile.variables.filter(v => v.id !== id)}});
+    if (result?.ok) { state.revealed.delete(id); delete state.plain[id]; }
     return;
   }
 
@@ -1082,7 +1089,7 @@ async function handleAction(act, target, event) {
     const variable = variableById(id);
     try {
       const epoch = revealEpoch, value = await plainValue(variable);
-      if (epoch !== revealEpoch) return;
+      if (epoch !== revealEpoch || !variableById(id)) return;
       state.plain[id] = value;
       state.revealed.add(id);
     } catch (error) {
@@ -1092,20 +1099,13 @@ async function handleAction(act, target, event) {
     return;
   }
 
-  if (act === "copy-key" || act === "copy-value") {
-    const subject = clipboardSubject(target);
-    if (!subject) return;
-    try {
-      if (act === "copy-key") {
-        await copyValue(subject.key, false, "已复制变量名");
-      } else if (subject.variable) {
-        await copyValue(await plainValue(subject.variable), subject.sensitive);
-      } else {
-        await copyValue(subject.sensitive ? await systemValue(subject.key) : subject.value, subject.sensitive);
-      }
-    } catch (error) {
-      toast(error.message, true);
-    }
+  if (act === "copy-key") {
+    await copyValue(target.dataset.key, false, "已复制变量名");
+    return;
+  }
+
+  if (act === "dismiss-restart-hint" || act === "restore-restart-hint") {
+    await run("save-settings", {hideRestartHint: act === "dismiss-restart-hint"});
     return;
   }
 
@@ -1122,6 +1122,7 @@ async function handleAction(act, target, event) {
 
   if (act === "edit") {
     const owner = state.selected;
+    const baseUpdatedAt = currentProfile()?.updatedAt;
     const variable = variableById(target.getAttribute("data-vid"));
     if (!variable) return;
     let value = variable.value;
@@ -1135,7 +1136,7 @@ async function handleAction(act, target, event) {
       }
     }
     if (intent !== intentSerial || state.sheet || state.dialog || state.view !== "profiles" || owner !== state.selected || !variableById(variable.id)) return;
-    state.sheet = { kind: "variable", index: 1, draft: { id: variable.id, key: variable.key, value: value, note: variable.note, enabled: variable.enabled, secret: variable.secret } };
+    state.sheet = { kind: "variable", profileID: owner, baseUpdatedAt, index: 1, draft: { id: variable.id, key: variable.key, value: value, note: variable.note, enabled: variable.enabled, secret: variable.secret } };
     render();
     const input = document.getElementById("f-key");
     if (input) input.focus();
@@ -1143,7 +1144,7 @@ async function handleAction(act, target, event) {
   }
 
   if (act === "add-variable") {
-    state.sheet = { kind: "variable", index: -1, draft: { id: "", key: "", value: "", note: "", enabled: true, secret: false } };
+    state.sheet = { kind: "variable", profileID: state.selected, index: -1, draft: { id: "", key: "", value: "", note: "", enabled: true, secret: false } };
     render();
     const input = document.getElementById("f-key");
     if (input) input.focus();
@@ -1266,6 +1267,14 @@ async function handleAction(act, target, event) {
 document.addEventListener("input", function (event) {
   const input = event.target;
   if (!input) return;
+  // Suggest a safe default only for new variables. An explicit classification always wins.
+  if (input.id === "f-key" && state.sheet?.index < 0 && !state.sheet.secretWasEdited) {
+    const key = input.value.trim().toUpperCase();
+    const secret = key !== "SSH_AUTH_SOCK" && (/(^|_)(PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|CREDENTIALS?|AUTH|APIKEY|PRIVATEKEY)(_|$)/.test(key)
+      || /(^|_)KEY(_ID)?$|^AWS_ACCESS_KEY/.test(key));
+    document.getElementById("f-secret").checked = secret;
+    document.getElementById("f-value").type = secret ? "password" : "text";
+  }
   if (input.closest("[data-sheet]") || input.closest("[data-dialog]")) {
     const box = input.closest("[data-sheet]") ? document.querySelector("[data-sheet-error]") : document.querySelector("[data-dialog-error]");
     if (box) box.hidden = true;
@@ -1279,6 +1288,7 @@ document.addEventListener("change", function (event) {
   const select = event.target;
   if (select?.id === "agent-choice") { selectAgent(select.value); updateAgentSection(); return; }
   if (select && select.id === "f-secret") {
+    state.sheet.secretWasEdited = true;
     document.getElementById("f-value").type = select.checked ? "password" : "text";
     return;
   }

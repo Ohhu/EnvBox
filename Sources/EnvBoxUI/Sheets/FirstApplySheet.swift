@@ -44,7 +44,7 @@ struct FirstApplySheet: View {
                 explanationRow(
                     icon: "arrow.uturn.backward.circle",
                     title: "可随时恢复",
-                    text: "停用配置后，EnvBox 只清理自己写入的变量。"
+                    text: "启用期间，保存的变量更改会自动同步。停用后只清理 EnvBox 写入的变量。"
                 )
                 explanationRow(
                     icon: "clock.arrow.circlepath",

@@ -100,6 +100,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var shellIntegrationEnabled: Bool
     public var launchAtLogin: Bool
     public var hasAcknowledgedRestartHint: Bool
+    public var hasDismissedShellHint: Bool
 
     public init(
         autoRestoreActiveProfile: Bool = true,
@@ -110,7 +111,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         hasCompletedFirstApply: Bool = false,
         shellIntegrationEnabled: Bool = false,
         launchAtLogin: Bool = true,
-        hasAcknowledgedRestartHint: Bool = false
+        hasAcknowledgedRestartHint: Bool = false,
+        hasDismissedShellHint: Bool = false
     ) {
         self.autoRestoreActiveProfile = autoRestoreActiveProfile
         self.includeLoginShellEnvironment = includeLoginShellEnvironment
@@ -121,6 +123,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.shellIntegrationEnabled = shellIntegrationEnabled
         self.launchAtLogin = launchAtLogin
         self.hasAcknowledgedRestartHint = hasAcknowledgedRestartHint
+        self.hasDismissedShellHint = hasDismissedShellHint
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -133,6 +136,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case shellIntegrationEnabled
         case launchAtLogin
         case hasAcknowledgedRestartHint
+        case hasDismissedShellHint
     }
 
     public init(from decoder: Decoder) throws {
@@ -147,6 +151,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         shellIntegrationEnabled = try container.decodeIfPresent(Bool.self, forKey: .shellIntegrationEnabled) ?? defaults.shellIntegrationEnabled
         launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         hasAcknowledgedRestartHint = try container.decodeIfPresent(Bool.self, forKey: .hasAcknowledgedRestartHint) ?? defaults.hasAcknowledgedRestartHint
+        hasDismissedShellHint = try container.decodeIfPresent(Bool.self, forKey: .hasDismissedShellHint) ?? defaults.hasDismissedShellHint
     }
 }
 

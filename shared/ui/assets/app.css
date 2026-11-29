@@ -570,12 +570,14 @@ html, body {
 }
 .vval.masked { letter-spacing: .16em; }
 .vacts { display: flex; justify-content: flex-end; gap: 2px; opacity: .55; }
-.vrow:hover .vacts, .srow:hover .vacts { opacity: 1; }
+.vrow:hover .vacts, .srow:hover .vacts, .vacts:focus-within { opacity: 1; }
 /* margin-left:auto belongs to the standalone utility buttons; inside a row it eats the
    leftover space and shifts the icons off the column edge (a row without a reveal button
    ended up 14px off). */
 .vacts .icon-btn { margin-left: 0; border-color: transparent; background: transparent; width: 26px; height: 26px; }
 .vacts .icon-btn:hover { background: var(--c-raised); }
+.vacts .danger:hover, .vacts .danger:focus-visible { color: #d94a4a; }
+.restart-hint { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: var(--fs-footnote); color: var(--c-text-secondary); }
 
 /* switch */
 
@@ -817,7 +819,7 @@ html, body {
 
 .srow {
   display: grid;
-  grid-template-columns: minmax(180px, 1.05fr) minmax(140px, 1.3fr) 76px 84px 82px;
+  grid-template-columns: minmax(180px, 1.05fr) minmax(140px, 1.3fr) 76px 84px 54px;
   align-items: center;
   gap: 14px;
   min-height: 46px;

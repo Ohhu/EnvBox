@@ -4,6 +4,16 @@ import Testing
 
 @Suite("Models")
 struct ModelTests {
+    @Test func hintPreferencesSurviveReloadAndOlderVaults() throws {
+        let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"hasAcknowledgedRestartHint":true}"#.utf8))
+        #expect(old.hasAcknowledgedRestartHint)
+        #expect(!old.hasDismissedShellHint)
+        var hidden = old
+        hidden.hasDismissedShellHint = true
+        let reloaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(hidden))
+        #expect(reloaded == hidden)
+    }
+
     @Test func fingerprintChangesWithEnabledValuesOnly() {
         var profile = sampleProfile(variables: [
             EnvVariable(key: "A", value: "1", isEnabled: true),

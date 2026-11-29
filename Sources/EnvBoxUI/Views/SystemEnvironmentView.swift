@@ -131,7 +131,7 @@ struct SystemEnvironmentView: View {
             )
         }
 
-        if let status = model.shellStatus, status.isSupported, !status.isInstalled {
+        if model.showsShellHint, model.shellStatus?.isSupported == true {
             InfoBanner(
                 icon: "terminal",
                 title: "让新终端自动载入当前配置",
@@ -139,14 +139,16 @@ struct SystemEnvironmentView: View {
                 tint: EnvBoxTheme.aqua,
                 actionTitle: "启用集成",
                 isWorking: model.isTogglingShellIntegration,
-                action: { Task { await model.setShellIntegration(true) } }
+                action: { Task { await model.setShellIntegration(true) } },
+                onDismissHint: { model.dismissHint(.shell) }
             )
-        } else if let status = model.shellStatus, !status.isSupported {
+        } else if model.showsShellHint, let status = model.shellStatus, !status.isSupported {
             InfoBanner(
                 icon: "terminal",
                 title: "当前 Shell 为 \(status.shellName)",
                 message: "EnvBox 的自动 Shell 集成目前仅支持 Zsh。配置仍会应用到系统环境，但新终端需要手动启停配置。",
-                tint: EnvBoxTheme.textSecondary(for: scheme)
+                tint: EnvBoxTheme.textSecondary(for: scheme),
+                onDismissHint: { model.dismissHint(.shell) }
             )
         }
     }

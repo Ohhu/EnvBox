@@ -51,6 +51,8 @@ func (f *fakeEnv) Remove(names []string) ([]string, error) {
 	return names, nil
 }
 
+func (f *fakeEnv) RollbackUntracked(winsys.ApplyReport) error { return nil }
+
 func newService(t *testing.T) (*Service, *fakeEnv) {
 	t.Helper()
 	dir := t.TempDir()

@@ -22,6 +22,7 @@ import (
 type EnvWriter interface {
 	Apply(profile model.EnvProfile, previouslyApplied []string) (winsys.ApplyReport, error)
 	Remove(names []string) ([]string, error)
+	RollbackUntracked(winsys.ApplyReport) error
 }
 
 // Report is the outcome shown to the user.
@@ -76,6 +77,14 @@ func (s *Service) activate(reference string) (*Report, error) {
 	if err := model.ValidateProfile(*profile); err != nil {
 		return nil, err
 	}
+	// A failed switch may already have revoked old keys or overwritten shared ones.
+	// Keep their owner, but durably mark it pending before touching either publication target.
+	if payload.ActiveProfileID != nil && *payload.ActiveProfileID != profile.ID && payload.AppliedFingerprint != nil {
+		payload.AppliedFingerprint = nil
+		if err := s.Store.Save(payload); err != nil {
+			return nil, fmt.Errorf("apply: 无法记录切换状态，未写入环境：%w", err)
+		}
+	}
 
 	report := &Report{Profile: profile.Name}
 	public := *profile
@@ -104,7 +113,7 @@ func (s *Service) activate(reference string) (*Report, error) {
 			}
 			payload.AppliedFingerprint = nil
 			if saveErr := s.Store.Save(payload); saveErr != nil {
-				err = errors.Join(err, fmt.Errorf("apply: 记录已写入变量 %s 失败：%w", strings.Join(applied.Applied, ", "), saveErr))
+				err = errors.Join(err, fmt.Errorf("apply: 无法记录已写入变量：%w", saveErr), s.Env.RollbackUntracked(applied))
 			}
 		}
 		// Do not publish a staged snapshot as though the profile was activated.
@@ -114,6 +123,21 @@ func (s *Service) activate(reference string) (*Report, error) {
 			}
 		}
 		return report, err
+	}
+
+	payload.ActiveProfileID = &profile.ID
+	payload.AppliedKeys = applied.Applied
+	fingerprint := profile.Fingerprint()
+	payload.AppliedFingerprint = &fingerprint
+	if err := s.Store.Save(payload); err != nil {
+		// Old owned names can still be cleaned up from disk. Never leave a newly
+		// published name or plaintext snapshot behind without a durable owner.
+		undoErr := s.Env.RollbackUntracked(applied)
+		var snapshotErr error
+		if s.Shell != nil {
+			snapshotErr = s.Shell.RemoveActivation()
+		}
+		return report, errors.Join(fmt.Errorf("apply: 未能记录激活状态：%w", err), undoErr, snapshotErr)
 	}
 
 	// Broadcast failures are not fatal: the registry is already correct and only
@@ -126,13 +150,6 @@ func (s *Service) activate(reference string) (*Report, error) {
 		}
 	}
 
-	payload.ActiveProfileID = &profile.ID
-	payload.AppliedKeys = applied.Applied
-	fingerprint := profile.Fingerprint()
-	payload.AppliedFingerprint = &fingerprint
-	if err := s.Store.Save(payload); err != nil {
-		return report, fmt.Errorf("apply: 环境已写入，但记录激活状态失败：%w", err)
-	}
 	report.Generation = fingerprint[:12]
 	return report, nil
 }

@@ -127,6 +127,7 @@ function uniqueName(proposed, profiles) {
 export class DemoBackend {
   constructor() {
     this.data = demoState();
+    this.nextVariableID = 1;
     this.kind = "demo";
     this.agentSetup = {ready:true, targets:[["claude", "Claude Code", ".claude"], ["codex", "Codex", ".agents"], ["cursor", "Cursor", ".cursor"]].map(([id,label,dir]) => ({id,label,status:"absent",destination:["C:","Users","dev",dir,"skills","envbox"].join("\\")}))};
   }
@@ -136,6 +137,16 @@ export class DemoBackend {
     for (const p of state.profiles) for (const v of p.variables) if (v.secret && v.value) v.value = MASK;
     for (const v of state.system) if (v.sensitive) v.value = MASK;
     return state;
+  }
+
+  syncEnvironment(profile) {
+    const data = this.data;
+    const variables = profile ? profile.variables.filter(v => v.enabled && !v.secret) : [];
+    const replaced = new Set([...data.appliedKeys, ...variables.map(v => v.key)].map(k => k.toUpperCase()));
+    data.system = data.system.filter(v => !replaced.has(v.key.toUpperCase()));
+    data.system.push(...variables.map(v => ({key:v.key, value:v.value, kind:"string", sensitive:false, applied:true})));
+    data.system.sort((a,b) => a.key.localeCompare(b.key));
+    data.appliedKeys = variables.map(v => v.key);
   }
 
   async dispatch(action, payload) {
@@ -158,12 +169,12 @@ export class DemoBackend {
       data.profiles.forEach(function (item) { item.active = false; });
       profile.active = true;
       data.activeId = profile.id;
-      data.appliedKeys = profile.variables.filter(function (v) { return v.enabled && !v.secret; }).map(function (v) { return v.key; });
+      this.syncEnvironment(profile);
       message = "已应用 " + profile.name + "（" + data.appliedKeys.length + " 个变量）";
     } else if (action === "deactivate") {
       data.profiles.forEach(function (item) { item.active = false; });
       data.activeId = "";
-      data.appliedKeys = [];
+      this.syncEnvironment(null);
       message = "已移除全部变量";
     } else if (action === "save-profile" && payload && payload.profile) {
       const incoming = payload.profile;
@@ -181,7 +192,8 @@ export class DemoBackend {
         const index = data.profiles.findIndex(function (p) { return p.id === incoming.id; });
         const copy = structuredClone(incoming);
         // A masked value coming back means "unchanged", the same rule both hosts use.
-        copy.variables = copy.variables.map(function (variable) {
+        copy.variables = copy.variables.map(variable => {
+          if (!variable.id) variable.id = "demo-v" + this.nextVariableID++;
           if (variable.value !== MASK || index < 0) return variable;
           const previous = data.profiles[index].variables.find(function (item) { return item.id === variable.id; });
           if (previous) variable.value = previous.value;
@@ -197,6 +209,7 @@ export class DemoBackend {
           copy.active = false;
           data.profiles.push(copy);
         }
+        if (copy.active) this.syncEnvironment(copy);
         message = "配置已保存";
       }
     } else if (action === "reveal" && payload) {
@@ -213,10 +226,11 @@ export class DemoBackend {
       }
     } else if (action === "delete-profile" && payload) {
       data.profiles = data.profiles.filter(function (p) { return p.id !== payload.id; });
-      if (data.activeId === payload.id) { data.activeId = ""; data.appliedKeys = []; }
+      if (data.activeId === payload.id) { data.activeId = ""; this.syncEnvironment(null); }
       message = "配置已删除";
     } else if (action === "save-settings" && payload) {
       if (payload.check) data.settings.check = payload.check;
+      if (typeof payload.hideRestartHint === "boolean") data.settings.hideRestartHint = payload.hideRestartHint;
       message = "设置已保存";
     } else if (action === "set-autostart" && payload) {
       data.autostart.enabled = Boolean(payload.enabled);

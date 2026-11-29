@@ -137,8 +137,12 @@ final class AppModel {
     @ObservationIgnored private var didBootstrap = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var needsAnotherSave = false
-    @ObservationIgnored private var isSavingNow = false
+    // All vault writes and environment changes use this FIFO; actors alone can reenter at awaits.
+    @ObservationIgnored private var workTail: Task<Bool, Never>?
+    private var queuedWork = 0
+    private var pendingSyncID: UUID?
+    private var syncingID: UUID?
+    @ObservationIgnored private var retryRetirement = false
     @ObservationIgnored private var lastImportRequestPath: String?
     @ObservationIgnored private var lastImportRequestDate: Date?
     @ObservationIgnored private var pendingEnvironmentRefresh = false
@@ -150,13 +154,14 @@ final class AppModel {
         store: VaultStore = VaultStore(),
         environmentReader: SystemEnvironmentReading = ShellEnvironmentReader(),
         shellIntegration: ShellIntegrationService = ShellIntegrationService(),
-        transferService: ConfigTransferService = ConfigTransferService()
+        transferService: ConfigTransferService = ConfigTransferService(),
+        activationService: ProfileActivationService? = nil
     ) {
         self.store = store
         self.environmentReader = environmentReader
         self.shellIntegration = shellIntegration
         self.transferService = transferService
-        self.activationService = ProfileActivationService(shellIntegration: shellIntegration)
+        self.activationService = activationService ?? ProfileActivationService(shellIntegration: shellIntegration)
     }
 
     // MARK: - Lifecycle
@@ -306,6 +311,14 @@ final class AppModel {
         }
         return fingerprint != payload.appliedFingerprint
     }
+
+    var isSyncingActiveProfile: Bool {
+        guard let id = activeProfileID else { return false }
+        if case .failed = saveState { return false }
+        return pendingSyncID == id || syncingID == id
+    }
+
+    var hasPendingWork: Bool { hasUnsavedChanges || pendingSyncID != nil || queuedWork > 0 }
 
     private func refreshActiveFingerprintCache() {
         if let active = payload.activeProfile {
@@ -545,13 +558,17 @@ final class AppModel {
 
     func deleteProfile(_ profileID: UUID) async {
         guard isVaultUnlocked else { return }
-        guard payload.profile(id: profileID) != nil else { return }
+        _ = await enqueueWork { [self] in await deleteStoredProfile(profileID) }.value
+    }
+
+    private func deleteStoredProfile(_ profileID: UUID) async -> Bool {
+        guard payload.profile(id: profileID) != nil else { return true }
         if payload.activeProfileID == profileID {
             do {
-                try await deactivateActiveProfile(showSuccessToast: false)
+                try await deactivateActiveProfile()
             } catch {
                 showAlert(title: "无法删除已启用的配置", message: error.localizedDescription)
-                return
+                return false
             }
         }
         payload.profiles.removeAll { $0.id == profileID }
@@ -564,6 +581,7 @@ final class AppModel {
         if selection == .system {
             Task { await refreshSystemEnvironment() }
         }
+        return true
     }
 
     // MARK: - Variable editing
@@ -588,29 +606,25 @@ final class AppModel {
             profile.variables.append(normalized)
         }
         try EnvBoxValidation.validate(profile: profile)
-        profile.updatedAt = Date()
-        payload.profiles[profileIndex] = profile
-        payload.touch()
-        scheduleSave()
+        commitVariableEdit(profile, at: profileIndex)
     }
 
     func deleteVariable(_ variableID: UUID, profileID: UUID) {
         guard isVaultUnlocked else { return }
         guard let profileIndex = payload.profiles.firstIndex(where: { $0.id == profileID }) else { return }
-        payload.profiles[profileIndex].variables.removeAll { $0.id == variableID }
-        payload.profiles[profileIndex].updatedAt = Date()
-        payload.touch()
-        scheduleSave()
+        var profile = payload.profiles[profileIndex]
+        guard let index = profile.variables.firstIndex(where: { $0.id == variableID }) else { return }
+        profile.variables.remove(at: index)
+        commitVariableEdit(profile, at: profileIndex)
     }
 
     func toggleVariable(_ variableID: UUID, profileID: UUID) {
         guard isVaultUnlocked else { return }
         guard let profileIndex = payload.profiles.firstIndex(where: { $0.id == profileID }) else { return }
         guard let variableIndex = payload.profiles[profileIndex].variables.firstIndex(where: { $0.id == variableID }) else { return }
-        payload.profiles[profileIndex].variables[variableIndex].isEnabled.toggle()
-        payload.profiles[profileIndex].updatedAt = Date()
-        payload.touch()
-        scheduleSave()
+        var profile = payload.profiles[profileIndex]
+        profile.variables[variableIndex].isEnabled.toggle()
+        commitVariableEdit(profile, at: profileIndex)
     }
 
     func variable(_ variableID: UUID, in profileID: UUID) -> EnvVariable? {
@@ -647,12 +661,22 @@ final class AppModel {
                 isSecret: variable.isSensitive
             )
         })
-        profile.updatedAt = Date()
-        payload.profiles[profileIndex] = profile
-        payload.touch()
-        scheduleSave()
+        commitVariableEdit(profile, at: profileIndex)
         showToast("已从系统环境补充 \(candidates.count) 个变量", style: .success)
         return candidates.count
+    }
+
+    private func commitVariableEdit(_ profile: EnvProfile, at index: Int) {
+        // A preexisting mismatch (e.g. failed apply) is not itself a new edit. Secret,
+        // disabled and metadata-only edits save normally without triggering publication.
+        let before = isActive(profileID: profile.id) ? payload.profiles[index].fingerprint() : nil
+        payload.profiles[index] = profile
+        payload.profiles[index].updatedAt = Date()
+        payload.touch()
+        scheduleSave()
+        if let before, before != activeFingerprintCache?.value {
+            pendingSyncID = profile.id
+        }
     }
 
     private func validateUniqueProfileName(_ name: String, excluding id: UUID? = nil) throws {
@@ -679,155 +703,160 @@ final class AppModel {
             sheet = SheetRoute(kind: .firstApply(profileID))
             return
         }
-        Task { await applyProfile(profileID) }
+        submitApply(profileID, source: .window)
     }
 
     func confirmFirstApply(_ profileID: UUID) {
         sheet = nil
-        Task { await applyProfile(profileID) }
+        submitApply(profileID, source: .window)
     }
 
-    private func applyProfile(_ profileID: UUID) async {
-        guard !isApplying else { return }
-        isApplying = true
-        applyingProfileID = profileID
-        do {
-            let report = try await performActivation(profileID: profileID)
-            isApplying = false
-            applyingProfileID = nil
-            if let warning = report.warnings.first {
-                showToast(warning, style: .warning)
-            } else {
-                showToast("配置已应用", style: .success)
-            }
-            Task { await refreshSystemEnvironment() }
-        } catch {
-            isApplying = false
-            applyingProfileID = nil
-            showAlert(title: "应用配置失败", message: error.localizedDescription)
-        }
-    }
+    private enum ApplySource { case window, menu, restore }
 
     @discardableResult
-    private func performActivation(profileID: UUID) async throws -> ActivationReport {
-        guard isVaultUnlocked else { throw EnvBoxError.vaultLocked }
-        guard let profile = payload.profile(id: profileID) else { throw EnvBoxError.invalidArchive }
-        let report = try await activationService.activate(
-            profile: profile,
-            previousAppliedKeys: payload.appliedKeys,
-            writeShellActivation: shouldWriteShellActivation
-        )
+    private func submitApply(_ profileID: UUID, source: ApplySource, reapply: Bool = false) -> Task<Bool, Never>? {
+        guard isVaultUnlocked, !isApplying else { return nil }
+        isApplying = true
+        applyingProfileID = profileID
+        return enqueueWork { [self] in
+            defer {
+                isApplying = false
+                applyingProfileID = nil
+                schedulePendingSyncIfNeeded()
+            }
+            do {
+                let saved = try await persistVault()
+                guard let profile = saved.profile(id: profileID) else { return false }
+                if source == .restore, saved.activeProfileID != profileID { return false }
+                // An automatic pass ahead of this request may already have applied the same edit.
+                if source != .restore, !reapply, saved.activeProfileID == profileID,
+                   saved.appliedFingerprint == profile.fingerprint() { return true }
+                if pendingSyncID == profileID { pendingSyncID = nil }
+                let report = try await performActivation(profile, from: saved)
+                if source == .menu {
+                    menuActionError = report.warnings.first
+                } else if let warning = report.warnings.first {
+                    showToast(warning, style: .warning)
+                } else if source == .window {
+                    showToast("配置已应用", style: .success)
+                }
+                if source != .restore { Task { await refreshSystemEnvironment() } }
+                return true
+            } catch {
+                switch source {
+                case .window: showAlert(title: "应用配置失败", message: error.localizedDescription)
+                case .menu: menuActionError = error.localizedDescription
+                case .restore: showToast("无法自动恢复上次的配置：\(error.localizedDescription)", style: .warning)
+                }
+                return false
+            }
+        }
+    }
+
+    /// Only called inside the work queue, using the exact snapshot saved before publication.
+    private func performActivation(_ profile: EnvProfile, from saved: VaultPayload) async throws -> ActivationReport {
+        let report: ActivationReport
+        do {
+            report = try await activationService.activate(
+                profile: profile,
+                previousAppliedKeys: saved.appliedKeys,
+                writeShellActivation: shouldWriteShellActivation
+            )
+        } catch {
+            // Activation may have removed the old script or some stale keys. Keep ownership for
+            // cleanup/retry; do not claim the previous environment is still fully applied.
+            if payload.activeProfileID != nil && payload.appliedFingerprint != nil {
+                payload.appliedFingerprint = nil
+                payload.touch()
+                hasUnsavedChanges = true
+                _ = try await persistVault()
+            }
+            throw error
+        }
         payload.activeProfileID = profile.id
         payload.appliedKeys = report.appliedKeys
-        let fingerprint = profile.fingerprint()
-        payload.appliedFingerprint = fingerprint
-        activeFingerprintCache = (profile.id, fingerprint)
+        retryRetirement = false
+        payload.appliedFingerprint = profile.fingerprint()
+        refreshActiveFingerprintCache() // The live profile may have changed during activation.
+        pendingSyncID = activeProfileNeedsApply ? profile.id : nil
         payload.settings.hasCompletedFirstApply = true
-        payload.settings.hasAcknowledgedRestartHint = false
         payload.touch()
         hasUnsavedChanges = true
-        let saved = await flush()
-        var warnings = report.warnings
-        if !saved {
-            warnings.append("环境已写入，但加密配置库保存失败。请检查 Keychain 权限后使用侧边栏的“重试保存”。")
+        do {
+            _ = try await persistVault()
+            return report
+        } catch {
+            return ActivationReport(
+                appliedKeys: report.appliedKeys, staleKeys: report.staleKeys,
+                activationScriptURL: report.activationScriptURL,
+                warnings: report.warnings + ["环境已写入，但加密配置库保存失败。请检查钥匙串权限后重试保存。"]
+            )
         }
-        return ActivationReport(
-            appliedKeys: report.appliedKeys,
-            staleKeys: report.staleKeys,
-            activationScriptURL: report.activationScriptURL,
-            warnings: warnings
-        )
     }
 
     func quickSwitch(_ profileID: UUID) async {
         menuActionError = nil
         guard isVaultUnlocked, !isApplying, !hasBlockingPresentation, !hasNativeModal else { return }
         guard let profile = payload.profile(id: profileID) else { return }
-        if isActive(profileID: profileID), payload.appliedFingerprint == profile.fingerprint() {
-            return
-        }
-        isApplying = true
-        applyingProfileID = profileID
-        do {
-            let report = try await performActivation(profileID: profileID)
-            isApplying = false
-            applyingProfileID = nil
-            menuActionError = report.warnings.first
-            Task { await refreshSystemEnvironment() }
-        } catch {
-            isApplying = false
-            applyingProfileID = nil
-            menuActionError = error.localizedDescription
-        }
+        if isActive(profileID: profileID), payload.appliedFingerprint == profile.fingerprint() { return }
+        _ = await submitApply(profileID, source: .menu)?.value
     }
 
     /// Both the detail button and the window command operate on the visible selection.
     func applySelectedProfile() {
         guard canPerform(.applySelected), let profile = selectedProfile else { return }
         if isActive(profileID: profile.id), !activeProfileNeedsApply {
-            Task { await applyProfile(profile.id) }
+            submitApply(profile.id, source: .window, reapply: true)
         } else {
             requestApply(profile.id)
         }
     }
 
     func requestDeactivate() {
-        guard activeProfile != nil && !isApplying else { return }
-        Task {
+        guard let id = activeProfileID, !isApplying else { return }
+        isApplying = true
+        enqueueWork { [self] in
+            defer { isApplying = false; schedulePendingSyncIfNeeded() }
+            guard activeProfileID == id else { return true }
             do {
-                try await deactivateActiveProfile(showSuccessToast: true)
+                try await deactivateActiveProfile()
+                showToast("已停用当前配置", style: .info)
+                return true
             } catch {
-                showAlert(title: "停用配置失败", message: error.localizedDescription)
+                let title = activeProfileID == nil ? "配置已停用，但状态保存失败" : "停用配置失败"
+                showAlert(title: title, message: error.localizedDescription)
+                return false
             }
         }
     }
 
-    private func deactivateActiveProfile(showSuccessToast: Bool) async throws {
-        guard isVaultUnlocked else { throw EnvBoxError.vaultLocked }
-        isApplying = true
+    private func deactivateActiveProfile() async throws {
+        let saved = try await persistVault()
         do {
-            try await activationService.deactivate(keys: payload.appliedKeys)
+            try await activationService.deactivate(keys: saved.appliedKeys)
         } catch {
-            isApplying = false
+            // A partial revocation invalidates the old fingerprint, not ownership of its keys.
+            payload.appliedFingerprint = nil
+            payload.touch()
+            hasUnsavedChanges = true
+            _ = try await persistVault()
             throw error
         }
         payload.activeProfileID = nil
         payload.appliedKeys = []
+        retryRetirement = false
         payload.appliedFingerprint = nil
         activeFingerprintCache = nil
+        pendingSyncID = nil
         payload.touch()
-        isApplying = false
-        applyingProfileID = nil
         hasUnsavedChanges = true
-        let saved = await flush()
-        if showSuccessToast {
-            if saved {
-                showToast("已停用当前配置", style: .info)
-            } else {
-                showToast("已停用，但状态尚未保存；请检查 Keychain 后重试保存", style: .warning)
-            }
-        }
+        _ = try await persistVault()
         Task { await refreshSystemEnvironment() }
     }
 
     private func restoreActiveProfile() async {
-        guard let profile = payload.activeProfile else { return }
-        do {
-            let report = try await activationService.activate(
-                profile: profile,
-                previousAppliedKeys: payload.appliedKeys,
-                writeShellActivation: shouldWriteShellActivation
-            )
-            payload.appliedKeys = report.appliedKeys
-            payload.appliedFingerprint = profile.fingerprint()
-            payload.touch()
-            scheduleSave()
-            if let warning = report.warnings.first {
-                showToast("自动恢复配置时出现警告：\(warning)", style: .warning)
-            }
-        } catch {
-            showToast("无法自动恢复上次的配置：\(error.localizedDescription)", style: .warning)
-        }
+        guard let id = activeProfileID else { return }
+        _ = await submitApply(id, source: .restore)?.value
     }
 
     // MARK: - Shell integration
@@ -836,12 +865,18 @@ final class AppModel {
         guard requireVaultUnlocked() else { return }
         guard !isTogglingShellIntegration else { return }
         isTogglingShellIntegration = true
+        defer { isTogglingShellIntegration = false }
+        _ = await enqueueWork { [self] in await updateShellIntegration(enabled) }.value
+    }
+
+    private func updateShellIntegration(_ enabled: Bool) async -> Bool {
         do {
             if enabled {
+                let saved = try await persistVault()
                 try await shellIntegration.removeActivationScript()
                 try await shellIntegration.install()
                 var warning: String?
-                if let profile = activeProfile {
+                if let profile = saved.activeProfile {
                     do {
                         _ = try await shellIntegration.writeActivationScript(profile: profile, staleKeys: [])
                     } catch {
@@ -877,8 +912,9 @@ final class AppModel {
             }
         } catch {
             showAlert(title: "Shell 集成失败", message: error.localizedDescription)
+            return false
         }
-        isTogglingShellIntegration = false
+        return true
     }
 
     func refreshShellStatus() async {
@@ -912,7 +948,7 @@ final class AppModel {
         }
     }
 
-    // MARK: - Restart hint
+    // MARK: - Optional guidance (never silences errors or destructive confirmations)
 
     var showsRestartHint: Bool {
         payload.settings.hasCompletedFirstApply
@@ -920,8 +956,26 @@ final class AppModel {
             && !payload.appliedKeys.isEmpty
     }
 
-    func acknowledgeRestartHint() {
-        payload.settings.hasAcknowledgedRestartHint = true
+    var showsShellHint: Bool {
+        isVaultUnlocked && !payload.settings.hasDismissedShellHint && shellStatus?.isInstalled == false
+    }
+
+    enum UsageHint { case restart, shell }
+
+    func dismissHint(_ hint: UsageHint) {
+        guard isVaultUnlocked else { return }
+        switch hint {
+        case .restart: payload.settings.hasAcknowledgedRestartHint = true
+        case .shell: payload.settings.hasDismissedShellHint = true
+        }
+        payload.touch()
+        scheduleSave()
+    }
+
+    func restoreUsageHints() {
+        guard isVaultUnlocked else { return }
+        payload.settings.hasAcknowledgedRestartHint = false
+        payload.settings.hasDismissedShellHint = false
         payload.touch()
         scheduleSave()
     }
@@ -1149,65 +1203,125 @@ final class AppModel {
     }
 
     @discardableResult
-    func saveNow(force: Bool = false) async -> Bool {
-        guard isVaultUnlocked else { return true }
-        if !force && !hasUnsavedChanges { return true }
-        if isSavingNow {
-            needsAnotherSave = true
-            return false
+    private func enqueueWork(_ operation: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
+        let previous = workTail
+        queuedWork += 1
+        let task = Task { @MainActor in
+            _ = await previous?.value
+            defer {
+                queuedWork -= 1
+                if queuedWork == 0 { workTail = nil }
+            }
+            return await operation()
         }
-        hasUnsavedChanges = true
-        saveTask = nil
-        isSavingNow = true
-        saveState = .saving
+        workTail = task
+        return task
+    }
 
-        repeat {
-            needsAnotherSave = false
+    /// Called only from the queue. Edits are still accepted at awaits; return a durable snapshot,
+    /// never an unsaved live profile or an old snapshot marked clean after a newer modification.
+    private func persistVault(force: Bool = false) async throws -> VaultPayload {
+        guard isVaultUnlocked else { throw EnvBoxError.vaultLocked }
+        guard force || hasUnsavedChanges else { return payload }
+        hasUnsavedChanges = true
+        saveState = .saving
+        while true {
             let snapshot = payload
             do {
                 try await store.save(snapshot)
-                // Save classification first. If revocation fails, the vault still knows which keys to retry.
-                let retired = Set(snapshot.retiredAppliedKeys)
-                if !retired.isEmpty && payload == snapshot {
-                    try await activationService.deactivate(keys: Array(retired))
-                    if payload.activeProfileID == snapshot.activeProfileID {
-                        payload.appliedKeys.removeAll { retired.contains($0) }
-                        payload.appliedFingerprint = nil
-                        payload.touch()
-                    }
-                    shellStatus = await shellIntegration.status()
-                }
-                saveState = .saved(Date())
-                if payload == snapshot {
-                    hasUnsavedChanges = false
-                } else {
-                    needsAnotherSave = true
-                }
             } catch {
                 saveState = .failed(error.localizedDescription)
-                isSavingNow = false
-                showAlert(title: "保存失败", message: error.localizedDescription)
-                return false
+                throw error
             }
-        } while needsAnotherSave
-
-        isSavingNow = false
-        return true
+            if payload == snapshot {
+                hasUnsavedChanges = false
+                saveState = .saved(Date())
+                return snapshot
+            }
+        }
     }
 
-    /// Flushes pending edits before application termination. Returns false if the vault could not be saved.
-    func flush() async -> Bool {
+    @discardableResult
+    func saveNow(force: Bool = false) async -> Bool {
         guard isVaultUnlocked else { return true }
+        cancelDelayedSave()
+        return await enqueueWork { [self] in await saveAndSynchronize(force: force) }.value
+    }
+
+    private func saveAndSynchronize(force: Bool = false) async -> Bool {
+        do {
+            var saved = try await persistVault(force: force)
+            while !isApplying, let id = pendingSyncID {
+                if hasUnsavedChanges { // An edit may have arrived as the preceding await returned.
+                    saved = try await persistVault()
+                    continue
+                }
+                // A switch or deactivation which gets here first supersedes the old edit.
+                pendingSyncID = nil
+                guard saved.activeProfileID == id, let profile = saved.activeProfile else { continue }
+                guard profile.fingerprint() != saved.appliedFingerprint else { continue }
+                syncingID = id
+                defer { syncingID = nil }
+                do {
+                    let report = try await performActivation(profile, from: saved)
+                    if let warning = report.warnings.first { showToast(warning, style: .warning) }
+                    if case .failed = saveState { return false }
+                    Task { await refreshSystemEnvironment() }
+                } catch {
+                    if case .failed = saveState { throw error }
+                    showToast("修改已保存，但自动应用失败：\(error.localizedDescription)", style: .warning)
+                    return true // The edit and cleanup keys are durable; manual apply can retry.
+                }
+                saved = try await persistVault()
+            }
+            // Older vaults may need revocation on unlock even with startup restoration disabled.
+            // Never interpret a pending fingerprint alone as a request to publish a profile.
+            if !isApplying, force || retryRetirement {
+                let retired = Set(saved.retiredAppliedKeys)
+                retryRetirement = !retired.isEmpty
+                guard retryRetirement else { return true }
+                try await activationService.deactivate(keys: Array(retired))
+                retryRetirement = false
+                payload.appliedKeys.removeAll { retired.contains($0) }
+                payload.appliedFingerprint = nil
+                payload.touch()
+                hasUnsavedChanges = true
+                _ = try await persistVault()
+            }
+            return true
+        } catch {
+            hasUnsavedChanges = true
+            saveState = .failed(error.localizedDescription)
+            showAlert(title: "保存失败", message: error.localizedDescription)
+            return false
+        }
+    }
+
+    private func schedulePendingSyncIfNeeded() {
+        guard pendingSyncID != nil else { return }
+        if case .failed = saveState { return } // User can retry the unsaved revision.
+        enqueueWork { [self] in await saveAndSynchronize() }
+    }
+
+    private func cancelDelayedSave() {
         saveTask?.cancel()
         saveTask = nil
-        var attempts = 0
-        while isSavingNow && attempts < 100 {
-            needsAnotherSave = true
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            attempts += 1
+    }
+
+    /// Termination also waits for reserved/in-flight environment writes and their bookkeeping.
+    func flush() async -> Bool {
+        guard isVaultUnlocked else { return true }
+        while true {
+            cancelDelayedSave()
+            if let tail = workTail {
+                _ = await tail.value
+                if workTail == nil, case .failed = saveState { return false }
+            } else if hasUnsavedChanges || pendingSyncID != nil {
+                guard await saveNow() else { return false }
+            } else {
+                return true
+            }
         }
-        if isSavingNow { return false }
-        return await saveNow()
     }
 
     // MARK: - Misc

@@ -58,3 +58,40 @@ func TestRegistryCleanupFailsClosed(t *testing.T) {
 		t.Fatal("failed stale-secret deletion must not report success or publish new values")
 	}
 }
+
+type rollbackRegistry struct {
+	recordingRegistry
+	entries map[string]EnvEntry
+}
+
+func (r *rollbackRegistry) QueryString(name string) (uint32, string, error) {
+	if e, found := r.entries[name]; found {
+		return e.Type, e.Value, nil
+	}
+	return 0, "", ErrorFileNotFound
+}
+
+func TestRollbackOnlyUndoesConfirmedUntrackedWritesThatStillMatch(t *testing.T) {
+	profile := model.EnvProfile{Variables: []model.EnvVariable{
+		{Key: "OWNED", Value: "new", IsEnabled: true}, {Key: "NEW", Value: "new", IsEnabled: true},
+		{Key: "FOREIGN", Value: "new", IsEnabled: true}, {Key: "CHANGED", Value: "new", IsEnabled: true},
+		{Key: "PRIVATE", Value: "vault only", IsEnabled: true, IsSecret: true},
+	}}
+	before := []EnvEntry{{Name: "Foreign", Value: "%USERPROFILE%", Type: RegExpandSZ}}
+	writer := &recordingRegistry{}
+	report, err := applyVariables(writer, before, profile, []string{"owned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo := &rollbackRegistry{entries: make(map[string]EnvEntry)}
+	for _, e := range writer.set {
+		undo.entries[e.Name] = e
+	}
+	undo.entries["CHANGED"] = EnvEntry{Name: "CHANGED", Value: "now external", Type: RegSZ}
+	if err := rollbackUntracked(undo, report.untracked); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(undo.deleted, []string{"NEW"}) || !reflect.DeepEqual(undo.set, before) {
+		t.Fatal("undo must preserve already-owned, private and externally changed entries")
+	}
+}

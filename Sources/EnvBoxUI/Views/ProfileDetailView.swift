@@ -63,7 +63,8 @@ struct ProfileDetailView: View {
                             Pill(text: "当前已启用", icon: "checkmark.circle.fill", tint: EnvBoxTheme.mint)
                         }
                         if model.isActive(profileID: profile.id), model.activeProfileNeedsApply {
-                            Pill(text: "待应用", icon: "arrow.up.circle.fill", tint: EnvBoxTheme.amber)
+                            Pill(text: model.isSyncingActiveProfile ? "同步中" : "待同步",
+                                 icon: "arrow.triangle.2.circlepath", tint: EnvBoxTheme.amber)
                         }
                     }
 
@@ -123,7 +124,7 @@ struct ProfileDetailView: View {
 
     @ViewBuilder
     private func applyButton(for profile: EnvProfile) -> some View {
-        if model.isApplying {
+        if model.isApplying || (model.isActive(profileID: profile.id) && model.isSyncingActiveProfile) {
             HStack(spacing: 7) {
                 ProgressView().controlSize(.small)
                 Text("正在应用…")
@@ -151,7 +152,7 @@ struct ProfileDetailView: View {
                 model.perform(.applySelected)
             } label: {
                 if model.isActive(profileID: profile.id) {
-                    Label("应用更改", systemImage: "arrow.up.circle.fill")
+                    Label("重试应用", systemImage: "arrow.clockwise")
                 } else {
                     Label("应用到此 Mac", systemImage: "bolt.fill")
                 }
@@ -187,29 +188,17 @@ struct ProfileDetailView: View {
 
     @ViewBuilder
     private func banners(for profile: EnvProfile) -> some View {
-        if model.isActive(profileID: profile.id), model.activeProfileNeedsApply {
-            InfoBanner(
-                icon: "arrow.triangle.2.circlepath",
-                title: "当前系统仍在使用上一次应用的值",
-                message: "编辑只会更新加密配置库。点击“应用更改”后，新打开的终端和 App 才会使用最新值。",
-                tint: EnvBoxTheme.amber,
-                actionTitle: "应用更改",
-                action: { model.perform(.applySelected) }
-            )
-        }
-
-        if model.showsRestartHint {
+        if model.isActive(profileID: profile.id), model.showsRestartHint {
             InfoBanner(
                 icon: "arrow.clockwise",
                 title: "已打开的终端仍在使用旧值",
-                message: "普通变量在新终端生效。敏感项仅供 CLI 按名取用。",
+                message: "已运行的进程不会更新环境。需要新值时，请重新打开终端或 App。",
                 tint: EnvBoxTheme.aqua,
-                actionTitle: "知道了",
-                action: { model.acknowledgeRestartHint() }
+                onDismissHint: { model.dismissHint(.restart) }
             )
         }
 
-        if let status = model.shellStatus, status.isSupported, !status.isInstalled {
+        if model.showsShellHint, model.shellStatus?.isSupported == true {
             InfoBanner(
                 icon: "terminal",
                 title: "新终端还不会自动读取配置",
@@ -217,7 +206,8 @@ struct ProfileDetailView: View {
                 tint: EnvBoxTheme.aqua,
                 actionTitle: "启用集成",
                 isWorking: model.isTogglingShellIntegration,
-                action: { Task { await model.setShellIntegration(true) } }
+                action: { Task { await model.setShellIntegration(true) } },
+                onDismissHint: { model.dismissHint(.shell) }
             )
         }
     }
@@ -317,7 +307,7 @@ struct ProfileDetailView: View {
         HStack(spacing: 6) {
             Image(systemName: "lock.fill")
                 .font(.system(size: 8.5))
-            Text("修改会自动保存。")
+            Text(model.isActive(profileID: profile.id) ? "修改自动保存，已启用的普通变量随之同步。" : "修改仅保存到此配置，不影响当前环境。")
                 .font(.system(size: 10))
             Spacer()
             if profile.enabledVariables.isEmpty {

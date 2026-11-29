@@ -60,20 +60,12 @@ struct SystemVariableRow: View {
                     }
                 }
                 IconButton(
-                    systemName: "tag",
+                    systemName: "doc.on.doc",
                     help: "复制变量名",
                     tint: Color.primary.opacity(0.62),
                     size: 26
                 ) {
                     model.copyKeyToClipboard(variable.key)
-                }
-                IconButton(
-                    systemName: "doc.on.doc",
-                    help: "复制值",
-                    tint: Color.primary.opacity(0.62),
-                    size: 26
-                ) {
-                    model.copyToClipboard(variable.value, sensitive: variable.isSensitive)
                 }
             }
             .opacity(isHovering ? 1 : 0.82)
@@ -98,7 +90,7 @@ struct SystemVariableRow: View {
                 model.copyToClipboard(variable.value, sensitive: variable.isSensitive)
             }
             Button("复制变量名") {
-                model.copyToClipboard(variable.key, sensitive: false)
+                model.copyKeyToClipboard(variable.key)
             }
         }
     }
@@ -167,7 +159,7 @@ struct ProfileVariableRow: View {
                     }
                 }
                 IconButton(
-                    systemName: "tag",
+                    systemName: "doc.on.doc",
                     help: "复制变量名",
                     tint: Color.primary.opacity(0.62),
                     size: 26
@@ -175,19 +167,18 @@ struct ProfileVariableRow: View {
                     model.copyKeyToClipboard(variable.key)
                 }
                 IconButton(
-                    systemName: "doc.on.doc",
-                    help: "复制值",
-                    tint: Color.primary.opacity(0.62),
-                    size: 26
-                ) {
-                    model.copyToClipboard(variable.value, sensitive: variable.isSecret)
-                }
-                IconButton(
                     systemName: "pencil",
                     help: "编辑变量",
                     tint: Color.primary.opacity(0.62),
                     size: 26,
                     action: onEdit
+                )
+                IconButton(
+                    systemName: "trash",
+                    help: "删除变量…",
+                    tint: EnvBoxTheme.rose,
+                    size: 26,
+                    action: onDeleteRequest
                 )
             }
             .opacity(isHovering ? 1 : 0.82)
