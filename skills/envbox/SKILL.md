@@ -1,25 +1,23 @@
 ---
 name: envbox
-description: 使用 EnvBox 激活配置中的令牌、密码或 Cookie 运行用户指定的本地命令，而不把值返回到对话或环境变量。用户提到 EnvBox、配置中的敏感项，或要用已保存的凭据调用 API 时使用。
+description: 查找 EnvBox 当前激活配置中的环境变量，或用已保存的变量运行命令、调用 API。用户问“我配过哪些环境变量”“配过这个服务的 API Key 吗”，或要找 token 等敏感环境变量时，用 `envbox describe` 查询，只返回元数据，不显示变量值。
 compatibility: 需要安装支持 --secret-stdin 的 EnvBox（Windows 或 macOS）。
 ---
 
-先读取本技能目录中的 `CLI_PATH.txt`（若存在）。它是本机 EnvBox CLI 的单行绝对路径，不是脚本；请以单一可执行文件路径传参，不要拼接 Shell 命令或使用 eval。仅用 `--version` 验证。文件缺失、路径失效或不是用户认可的安装位置时，从 EnvBox 设置中的 Agent 接入（CLI 与 Skill）取得实际路径，不要猜测或下载替代程序。下文以 `envbox` 代指它，Windows PowerShell 调用形式为 `& $cli --version`。
+从本技能目录的 `CLI_PATH.txt` 读取 CLI 绝对路径。确认它指向用户认可的 EnvBox 安装位置后，按路径直接调用，不拼接命令或使用 `eval`。文件缺失、路径失效或不可信时，从 EnvBox 设置的「Agent 接入」或「CLI 与 Skill」获取，不猜测或下载替代程序。下文的 `envbox` 指这个绝对路径。
 
-先确定用户要用的键名、目标程序和目的地；不明确就询问，不要猜测凭据接收方。用 `envbox describe KEY` 确认激活配置里有这个键且 `isSecret` 为真。只有键名和标记，没有值。没有激活配置，或键缺失、未启用、未标敏感时，请用户在 EnvBox 中处理，不要改读系统环境或旧快照。
+**查变量。** 知道键名用 `envbox describe KEY`；只知道服务或用途，用 `envbox describe` 列出已启用的变量，再按返回的 `name` 筛选。只问“有没有”就报告匹配的键名。`available: false` 表示没有激活配置；已激活但无匹配，就报告“当前配置未找到”。不改查系统环境或旧快照。
 
-在一次调用内把值交给可信程序：
+**用普通变量。** 先用 `envbox describe KEY` 确认目标键已启用，再用 `envbox exec -- PROGRAM [ARGS...]` 运行用户指定的可信程序。子进程也可能继承其他环境变量。每次 `exec` 都使用执行时的激活配置，之前的查询不会锁定它。
 
-```text
-envbox exec --secret-stdin KEY -- PROGRAM [ARGS...]
-```
+**用凭据。** 用 `envbox describe KEY` 确认 `isSecret` 为真；未标敏感时，请用户先在 EnvBox 中标记。使用用户认可的接收程序绝对路径和目的地，不明确就先询问。`envbox exec --secret-stdin KEY -- ABSOLUTE_PROGRAM_PATH [ARGS...]` 每次传入一项凭据，按原始 UTF-8 写入 stdin，不补换行。用 `envbox exec --help` 可检查是否支持该选项。
 
-stdin 是该项原始 UTF-8 字节，不自动补换行；一次一项。优先使用程序自己的 stdin 选项。例如，已授权的 HTTPS 服务需要单行 Bearer token 时，curl 8.3+ 可以把标准输入读入自己的局部变量。将示例地址换成用户指定的目的地，Windows 用 curl.exe：
+例：用 curl 8.3+ 向用户指定的 HTTPS 地址发送单行 Bearer token，只返回状态码。`cli` 和 `curl_bin` 分别为已确认的 EnvBox 和 curl 绝对路径，`url` 为该地址：
 
 ```sh
-envbox exec --secret-stdin API_TOKEN -- curl -q --variable 'token@-' --expand-header 'Authorization: Bearer {{token}}' --silent --show-error --output /dev/null --write-out '%{http_code}' https://api.example.test/status
+"$cli" exec --secret-stdin API_TOKEN -- "$curl_bin" -q --variable 'token@-' --expand-header 'Authorization: Bearer {{token}}' --silent --show-error --output /dev/null --write-out '%{http_code}' "$url"
 ```
 
-Windows 将 `/dev/null` 换为 `NUL`。自有脚本也可以在进程内读 stdin，例如 Python 的 `token = sys.stdin.buffer.read().decode("utf-8")`，然后交给同一进程中的 SDK。不把 token 再作为另一个进程的参数或环境变量。
+PowerShell 将开头的 `"$cli"` 换为 `& $cli`，`$curl_bin` 指向已确认的 curl.exe，`/dev/null` 换为 `NUL`。
 
-不要先输出、复制或转存凭据，也不要通过 `print`、echo、verbose、trace、环境转储或打印请求头来验证。子程序可以读取并泄露收到的内容；只回传任务所需的结果，不假设工具输出会自动脱敏。只支持环境变量、明文参数或凭据文件的工具不适合此模式，改用支持 stdin 的客户端，或先说明限制。
+接收程序能读到凭据，不要打印、记录或转存它，只返回任务结果。客户端不能从 stdin 接收凭据时，换用支持的客户端；没有合适的就停止并说明原因，不改用明文参数、环境变量或凭据文件。
